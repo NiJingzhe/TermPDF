@@ -1,0 +1,152 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - dev
+      - master
+  pull_request:
+    branches:
+      - master
+      - dev
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+jobs:
+  fmt:
+    name: fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  test-linux:
+    name: test-linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo and PDFium
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+            .cache/pdfium/
+          key: ci-linux-${{ hashFiles('Cargo.lock', 'build.rs') }}
+          restore-keys: |
+            ci-linux-
+      - name: Run tests
+        run: cargo test
+        env:
+          TERMPDF_PDFIUM_VARIANT: linux-x64-glibc
+          GH_TOKEN: ${{ github.token }}
+
+  test-macos:
+    name: test-macos
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo and PDFium
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+            .cache/pdfium/
+          key: ci-macos-${{ hashFiles('Cargo.lock', 'build.rs') }}
+          restore-keys: |
+            ci-macos-
+      - name: Run tests
+        run: cargo test
+        env:
+          TERMPDF_PDFIUM_VARIANT: macos-arm64
+          GH_TOKEN: ${{ github.token }}
+
+  build-linux-manylinux:
+    name: build-linux-manylinux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make scripts executable
+        run: chmod +x scripts/fetch_pdfium.sh
+      - name: Cache PDFium
+        uses: actions/cache@v4
+        with:
+          path: .cache/pdfium/
+          key: ci-pdfium-linux-x64-${{ hashFiles('scripts/fetch_pdfium.sh') }}
+      - name: Fetch Linux x64 PDFium
+        run: scripts/fetch_pdfium.sh linux-x64-glibc
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Build Linux x86_64 release binary in manylinux_2_28
+        run: |
+          docker run --rm \
+            --platform linux/amd64 \
+            -e CARGO_HOME=/cargo \
+            -e RUSTUP_HOME=/cargo/rustup \
+            -e TERMPDF_PDFIUM_VARIANT=linux-x64-glibc \
+            -e TARGET_TRIPLE=x86_64-unknown-linux-gnu \
+            -v "$PWD":/workspace \
+            -v cargo-registry:/cargo/registry \
+            -v cargo-rustup:/cargo/rustup \
+            -v cargo-git:/cargo/git \
+            -w /workspace \
+            quay.io/pypa/manylinux_2_28_x86_64 \
+            bash -euo pipefail -c 'curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal && . /cargo/env && rustup target add "$TARGET_TRIPLE" && cargo build --release --target "$TARGET_TRIPLE"'
+      - name: Verify Linux glibc compatibility
+        run: |
+          python3 - target/x86_64-unknown-linux-gnu/release/termpdf <<'EOF'
+          import re, subprocess, sys
+          binary = sys.argv[1]
+          out = subprocess.check_output(["readelf", "-V", binary], text=True)
+          vers = sorted(
+              {tuple(int(x) for x in m.split(".")) for m in re.findall(r"GLIBC_(\d+(?:\.\d+)+)", out)}
+          )
+          print(f"{binary} GLIBC requirements: {['.'.join(map(str, v)) for v in vers]}")
+          if not vers:
+              sys.exit(f"error: could not detect GLIBC versions in {binary}")
+          if any(v > (2, 28) for v in vers):
+              sys.exit(f"error: {binary} requires GLIBC > 2.28")
+          EOF
+
+  ci-pass:
+    name: ci-pass
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - fmt
+      - test-linux
+      - test-macos
+      - build-linux-manylinux
+    steps:
+      - name: Require all CI jobs to succeed
+        run: |
+          results="${{ needs.fmt.result }} ${{ needs.test-linux.result }} ${{ needs.test-macos.result }} ${{ needs.build-linux-manylinux.result }}"
+          echo "CI job results: $results"
+          for r in $results; do
+            if [ "$r" != "success" ]; then
+              echo "CI gate failed: one or more jobs did not succeed"
+              exit 1
+            fi
+          done

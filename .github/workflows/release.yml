@@ -8,9 +8,53 @@ on:
 
 permissions:
   contents: write
+  checks: read
 
 jobs:
+  verify-ci:
+    name: Verify CI gate before release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify commit is on master
+        run: |
+          git fetch origin master
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
+            echo "error: commit $GITHUB_SHA is not on origin/master; merge into master before tagging a release" >&2
+            exit 1
+          fi
+      - name: Verify ci-pass succeeded for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs" --paginate > check_runs.json
+          python3 - check_runs.json "$GITHUB_SHA" <<'EOF'
+          import json, sys
+          with open(sys.argv[1]) as f:
+              text = f.read().strip()
+          # gh api --paginate may emit concatenated JSON objects across pages
+          decoder = json.JSONDecoder()
+          idx = 0
+          runs = []
+          while idx < len(text):
+              obj, idx = decoder.raw_decode(text, idx)
+              runs.extend(obj.get("check_runs", []))
+              while idx < len(text) and text[idx].isspace():
+                  idx += 1
+          sha = sys.argv[2]
+          ci_runs = [r for r in runs if r.get("name") == "ci-pass"]
+          if any(r.get("status") == "completed" and r.get("conclusion") == "success" for r in ci_runs):
+              print(f"Verified: ci-pass succeeded for {sha}")
+              sys.exit(0)
+          statuses = [(r.get("status"), r.get("conclusion")) for r in ci_runs]
+          sys.exit(f"error: ci-pass has not succeeded for {sha} (found: {statuses}). Wait for CI to pass on master before tagging.")
+          EOF
+
   build-macos-arm64:
+    needs:
+      - verify-ci
     runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
@@ -39,6 +83,8 @@ jobs:
           files: dist/*.tar.gz
 
   build-linux:
+    needs:
+      - verify-ci
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
