@@ -76,7 +76,9 @@ It focuses on reader-oriented navigation for kitty-compatible terminals, with im
 yay -S tpdf
 ```
 
-### For Mac:
+### For macOS and Linux (Homebrew)
+
+Supported on macOS (`arm64`) and Linux (`x86_64`, `arm64`).
 
 Homebrew tap:
 
