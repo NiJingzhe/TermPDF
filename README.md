@@ -8,6 +8,13 @@ It focuses on reader-oriented navigation for kitty-compatible terminals, with im
 
 ## CHANGELOG
 
+### 0.5.1
+
+- Added a startup runtime Kitty graphics probe (`a=q`) before entering the alternate screen, falling back to the terminal whitelist when unavailable.
+- Added `PageBitmapCache` keyed by page size and dark mode, cached `DocumentLayout`, `O(log N)` scroll/match lookup, integer alpha blending, idle adjacent-page prewarming, and `render_nonce` / input-event redraw gating to eliminate redundant PDFium rasterizations and viewport frame rebuilds.
+- Added `LayeredRendererState` to upload each page once (`f=24` RGB), scroll/pan via lightweight Kitty `a=p` crop placements, retain off-screen bitmaps in terminal memory (`d=i`) across outline toggles and page turns, and render cursor/selection/search/follow overlays as tight z-ordered RGBA masks (`z = -500000000`).
+- Switched Linux release builds to `manylinux_2_28` (`glibc >= 2.28`) and added Linux (`x86_64`, `arm64`) Homebrew tap support.
+
 ### 0.5.0
 
 - Added a restricted `:` command mode for jumping to stable page, text-line, glyph, link, and image refs inside the open TUI.
@@ -130,8 +137,8 @@ termpdf completions fish > ~/.config/fish/completions/termpdf.fish
 Download the archive for your platform from the GitHub Releases page, then extract it:
 
 ```bash
-tar -xzf termpdf-0.5.0-x86_64-unknown-linux-gnu.tar.gz
-cd termpdf-0.5.0-x86_64-unknown-linux-gnu
+tar -xzf termpdf-0.5.1-x86_64-unknown-linux-gnu.tar.gz
+cd termpdf-0.5.1-x86_64-unknown-linux-gnu
 ./termpdf path/to/file.pdf
 ```
 

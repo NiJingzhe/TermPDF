@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use crossterm::terminal::WindowSize;
 use ratatui::layout::Rect;
@@ -101,6 +102,26 @@ pub struct PageRenderPlan {
     pub crop_height: u32,
     pub placement_columns: u16,
     pub placement_rows: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PageBitmapKey {
+    pub page_index: usize,
+    pub bitmap_width: u32,
+    pub bitmap_height: u32,
+    pub dark_mode: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageOverlayFrame {
+    pub page_index: usize,
+    pub placement_col: u16,
+    pub placement_row: u16,
+    pub offset_x: u16,
+    pub offset_y: u16,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -267,12 +288,25 @@ pub fn compose_visible_page_frame_with_offsets(
         .y
         .min(frame_height.saturating_sub(copy_height));
 
-    for y in 0..copy_height {
-        let src_offset = (((source.crop_y + y) * source.bitmap_width + source.crop_x) * 4) as usize;
-        let dst_offset = (((frame_offset_y + y) * frame_width + frame_offset_x) * 4) as usize;
-        let row_bytes = (copy_width * 4) as usize;
-        rgba[dst_offset..dst_offset + row_bytes]
-            .copy_from_slice(&source.rgba[src_offset..src_offset + row_bytes]);
+    if frame_offset_x == 0
+        && frame_offset_y == 0
+        && copy_width == frame_width
+        && copy_height == frame_height
+        && source.crop_x == 0
+        && source.bitmap_width == copy_width
+    {
+        let src_offset = (source.crop_y * source.bitmap_width * 4) as usize;
+        let total_bytes = (copy_width * copy_height * 4) as usize;
+        rgba[..total_bytes].copy_from_slice(&source.rgba[src_offset..src_offset + total_bytes]);
+    } else {
+        for y in 0..copy_height {
+            let src_offset =
+                (((source.crop_y + y) * source.bitmap_width + source.crop_x) * 4) as usize;
+            let dst_offset = (((frame_offset_y + y) * frame_width + frame_offset_x) * 4) as usize;
+            let row_bytes = (copy_width * 4) as usize;
+            rgba[dst_offset..dst_offset + row_bytes]
+                .copy_from_slice(&source.rgba[src_offset..src_offset + row_bytes]);
+        }
     }
 
     if dark_mode {
@@ -384,9 +418,88 @@ pub fn invert_rgba_in_place(bytes: &mut [u8]) {
     }
 }
 
+pub struct PageBitmapCache {
+    entries: HashMap<PageBitmapKey, Arc<[u8]>>,
+    order: VecDeque<PageBitmapKey>,
+    capacity: usize,
+}
+
+impl Default for PageBitmapCache {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_RENDER_CACHE_CAPACITY)
+    }
+}
+
+impl PageBitmapCache {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn touch(&mut self, key: PageBitmapKey) {
+        if self.order.back() == Some(&key) {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|existing| existing == &key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key);
+    }
+
+    fn evict_if_needed(&mut self) {
+        while self.entries.len() > self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn contains(&self, key: PageBitmapKey) -> bool {
+        self.entries.contains_key(&key)
+    }
+
+    pub fn get(&mut self, key: PageBitmapKey) -> Option<Arc<[u8]>> {
+        let value = self.entries.get(&key).cloned()?;
+        self.touch(key);
+        Some(value)
+    }
+
+    pub fn peek(&self, key: PageBitmapKey) -> Option<Arc<[u8]>> {
+        self.entries.get(&key).cloned()
+    }
+
+    pub fn insert(&mut self, key: PageBitmapKey, rgba: Arc<[u8]>) -> Arc<[u8]> {
+        self.entries.insert(key, Arc::clone(&rgba));
+        self.touch(key);
+        self.evict_if_needed();
+        rgba
+    }
+
+    pub fn get_or_insert_with<E, F>(
+        &mut self,
+        key: PageBitmapKey,
+        render: F,
+    ) -> Result<Arc<[u8]>, E>
+    where
+        F: FnOnce() -> Result<Arc<[u8]>, E>,
+    {
+        if let Some(existing) = self.get(key) {
+            return Ok(existing);
+        }
+
+        let rendered = render()?;
+        Ok(self.insert(key, rendered))
+    }
+}
+
 pub struct PageRenderCache {
     entries: HashMap<PageRenderInfo, RenderedPage>,
-    order: Vec<PageRenderInfo>,
+    order: VecDeque<PageRenderInfo>,
     capacity: usize,
 }
 
@@ -394,7 +507,7 @@ impl Default for PageRenderCache {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
-            order: Vec::new(),
+            order: VecDeque::new(),
             capacity: DEFAULT_RENDER_CACHE_CAPACITY,
         }
     }
@@ -404,20 +517,24 @@ impl PageRenderCache {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             entries: HashMap::new(),
-            order: Vec::new(),
+            order: VecDeque::new(),
             capacity: capacity.max(1),
         }
     }
 
     fn touch(&mut self, key: PageRenderInfo) {
-        self.order.retain(|existing| existing != &key);
-        self.order.push(key);
+        if self.order.back() == Some(&key) {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|existing| existing == &key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key);
     }
 
     fn evict_if_needed(&mut self) {
         while self.entries.len() > self.capacity {
-            if let Some(oldest) = self.order.first().copied() {
-                self.order.remove(0);
+            if let Some(oldest) = self.order.pop_front() {
                 self.entries.remove(&oldest);
             } else {
                 break;
@@ -464,6 +581,11 @@ impl PageRenderCache {
 
         Ok(self.entries.get(&key).expect("render cache just inserted"))
     }
+}
+
+pub fn cell_pixels_known(window: &WindowSize) -> bool {
+    (window.columns > 0 && window.rows > 0 && window.width > 0 && window.height > 0)
+        || crate::term_pixels::cached_cell_pixels().is_some()
 }
 
 pub fn viewport_pixels(area: Rect, window: WindowSize) -> ViewportPixels {
@@ -566,14 +688,34 @@ pub fn current_page_for_scroll(
     scroll_y: u32,
     viewport_height: u32,
 ) -> usize {
-    let center_y = scroll_y.saturating_add(viewport_height / 2);
+    if layout.pages.is_empty() {
+        return 0;
+    }
 
-    layout
-        .pages
-        .iter()
-        .min_by_key(|page| distance_to_vertical_range(center_y, page.doc_y, page.bitmap_height))
-        .map(|page| page.page_index)
-        .unwrap_or(0)
+    let center_y = scroll_y.saturating_add(viewport_height / 2);
+    if layout.pages.len() <= 8 {
+        return layout
+            .pages
+            .iter()
+            .min_by_key(|page| distance_to_vertical_range(center_y, page.doc_y, page.bitmap_height))
+            .map(|page| page.page_index)
+            .unwrap_or(0);
+    }
+
+    let idx = layout.pages.partition_point(|page| page.doc_y <= center_y);
+    let prev = idx.saturating_sub(1);
+    let prev_page = layout.pages[prev];
+    let prev_dist = distance_to_vertical_range(center_y, prev_page.doc_y, prev_page.bitmap_height);
+
+    if let Some(curr_page) = layout.pages.get(idx) {
+        let curr_dist =
+            distance_to_vertical_range(center_y, curr_page.doc_y, curr_page.bitmap_height);
+        if curr_dist < prev_dist {
+            return curr_page.page_index;
+        }
+    }
+
+    prev_page.page_index
 }
 
 pub fn build_visible_page_plans(
@@ -996,8 +1138,190 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn compose_page_overlay_frame(
+    page_index: usize,
+    bitmap_width: u32,
+    bitmap_height: u32,
+    crop_x: u32,
+    crop_y: u32,
+    visible_width: u32,
+    visible_height: u32,
+    placement_col: u16,
+    placement_row: u16,
+    frame_offset_x: u16,
+    frame_offset_y: u16,
+    page_bbox: PdfRect,
+    cell: CellPixels,
+    passive_highlights: &[PdfRect],
+    active_highlight: Option<PdfRect>,
+    selection_highlights: &[PdfRect],
+    cursor_highlight: Option<PdfRect>,
+    follow_tags: &[FollowTag],
+) -> Option<PageOverlayFrame> {
+    if visible_width == 0 || visible_height == 0 {
+        return None;
+    }
+
+    let mut rects: Vec<([u32; 4], [u8; 4])> = Vec::new();
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+
+    let mut push_rect = |bounds: PdfRect, color: [u8; 4]| {
+        if let Some((left, top, right, bottom)) = project_pdf_rect_coords(
+            bitmap_width,
+            bitmap_height,
+            crop_x,
+            crop_y,
+            page_bbox,
+            bounds,
+            visible_width,
+            visible_height,
+        ) {
+            min_x = min_x.min(left);
+            min_y = min_y.min(top);
+            max_x = max_x.max(right);
+            max_y = max_y.max(bottom);
+            rects.push(([left, top, right, bottom], color));
+        }
+    };
+
+    for bounds in passive_highlights {
+        push_rect(*bounds, SEARCH_HIGHLIGHT_RGBA);
+    }
+    if let Some(bounds) = active_highlight {
+        push_rect(bounds, ACTIVE_SEARCH_HIGHLIGHT_RGBA);
+    }
+    for bounds in selection_highlights {
+        push_rect(*bounds, SELECTION_HIGHLIGHT_RGBA);
+    }
+    if let Some(bounds) = cursor_highlight {
+        push_rect(bounds, CURSOR_HIGHLIGHT_RGBA);
+    }
+
+    let mut projected_tags: Vec<(u32, u32, u32, u32, &FollowTag)> = Vec::new();
+    for tag in follow_tags {
+        if let Some((left, top, _, _)) = project_pdf_rect_coords(
+            bitmap_width,
+            bitmap_height,
+            crop_x,
+            crop_y,
+            page_bbox,
+            tag.bounds,
+            visible_width,
+            visible_height,
+        ) {
+            let (tag_w, tag_h) = follow_tag_badge_size(&tag.label);
+            let bg_right = left.saturating_add(tag_w).min(visible_width);
+            let bg_bottom = top.saturating_add(tag_h).min(visible_height);
+            if left < bg_right && top < bg_bottom {
+                min_x = min_x.min(left);
+                min_y = min_y.min(top);
+                max_x = max_x.max(bg_right);
+                max_y = max_y.max(bg_bottom);
+                projected_tags.push((left, top, bg_right, bg_bottom, tag));
+            }
+        }
+    }
+
+    if rects.is_empty() && projected_tags.is_empty() {
+        return None;
+    }
+
+    let width = max_x.saturating_sub(min_x);
+    let height = max_y.saturating_sub(min_y);
+    if width == 0 || height == 0 {
+        return None;
+    }
+
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    for ([left, top, right, bottom], color) in rects {
+        for y in (top - min_y)..(bottom - min_y) {
+            let row_start = (y * width) as usize;
+            for x in (left - min_x)..(right - min_x) {
+                let offset = (row_start + x as usize) * 4;
+                blend_rgba_over(&mut rgba[offset..offset + 4], color);
+            }
+        }
+    }
+
+    let glyph_advance = (FOLLOW_TAG_GLYPH_WIDTH + FOLLOW_TAG_GLYPH_SPACING) * FOLLOW_TAG_FONT_SCALE;
+    for (left, top, bg_right, bg_bottom, tag) in projected_tags {
+        let local_left = left - min_x;
+        let local_top = top - min_y;
+        let local_right = bg_right - min_x;
+        let local_bottom = bg_bottom - min_y;
+        for y in local_top..local_bottom {
+            let row_start = (y * width) as usize;
+            for x in local_left..local_right {
+                let offset = (row_start + x as usize) * 4;
+                blend_rgba_over(&mut rgba[offset..offset + 4], FOLLOW_TAG_BG_RGBA);
+            }
+        }
+
+        let mut cursor_x = local_left + FOLLOW_TAG_PADDING_X;
+        let baseline_y = local_top + FOLLOW_TAG_PADDING_Y;
+        for ch in tag.label.chars() {
+            draw_glyph_5x7_scaled(
+                &mut rgba,
+                width,
+                0,
+                0,
+                cursor_x,
+                baseline_y,
+                ch,
+                FOLLOW_TAG_FG_RGBA,
+                local_right,
+                local_bottom,
+            );
+            cursor_x = cursor_x.saturating_add(glyph_advance);
+        }
+    }
+
+    let cell_w = u32::from(cell.width.max(1));
+    let cell_h = u32::from(cell.height.max(1));
+    let screen_x = u32::from(placement_col) * cell_w + u32::from(frame_offset_x) + min_x;
+    let screen_y = u32::from(placement_row) * cell_h + u32::from(frame_offset_y) + min_y;
+
+    Some(PageOverlayFrame {
+        page_index,
+        placement_col: (screen_x / cell_w) as u16,
+        placement_row: (screen_y / cell_h) as u16,
+        offset_x: (screen_x % cell_w) as u16,
+        offset_y: (screen_y % cell_h) as u16,
+        width,
+        height,
+        rgba,
+    })
+}
+
 fn project_pdf_rect_to_visible_pixels(
     source: &RenderedPage,
+    page_bbox: PdfRect,
+    bounds: PdfRect,
+    visible_width: u32,
+    visible_height: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    project_pdf_rect_coords(
+        source.bitmap_width,
+        source.bitmap_height,
+        source.crop_x,
+        source.crop_y,
+        page_bbox,
+        bounds,
+        visible_width,
+        visible_height,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_pdf_rect_coords(
+    bitmap_width: u32,
+    bitmap_height: u32,
+    crop_x: u32,
+    crop_y: u32,
     page_bbox: PdfRect,
     bounds: PdfRect,
     visible_width: u32,
@@ -1011,15 +1335,15 @@ fn project_pdf_rect_to_visible_pixels(
         return None;
     }
 
-    let scale_x = source.bitmap_width as f32 / page_bbox.width;
-    let scale_y = source.bitmap_height as f32 / page_bbox.height;
+    let scale_x = bitmap_width as f32 / page_bbox.width;
+    let scale_y = bitmap_height as f32 / page_bbox.height;
     let projected_top = (page_bbox.height - (bounds.y + bounds.height)).max(0.0);
     let projected_bottom = (page_bbox.height - bounds.y).max(0.0);
 
-    let left = (bounds.x * scale_x).floor() as i32 - source.crop_x as i32;
-    let top = (projected_top * scale_y).floor() as i32 - source.crop_y as i32;
-    let right = ((bounds.x + bounds.width) * scale_x).ceil() as i32 - source.crop_x as i32;
-    let bottom = (projected_bottom * scale_y).ceil() as i32 - source.crop_y as i32;
+    let left = (bounds.x * scale_x).floor() as i32 - crop_x as i32;
+    let top = (projected_top * scale_y).floor() as i32 - crop_y as i32;
+    let right = ((bounds.x + bounds.width) * scale_x).ceil() as i32 - crop_x as i32;
+    let bottom = (projected_bottom * scale_y).ceil() as i32 - crop_y as i32;
 
     let clamped_left = left.max(0) as u32;
     let clamped_top = top.max(0) as u32;
@@ -1037,17 +1361,30 @@ fn project_pdf_rect_to_visible_pixels(
 }
 
 fn blend_rgba_over(dst: &mut [u8], src: [u8; 4]) {
-    let src_alpha = src[3] as f32 / 255.0;
-    if src_alpha <= 0.0 {
+    let sa = src[3];
+    if sa == 0 {
+        return;
+    }
+    if sa == 255 || dst[3] == 0 {
+        dst.copy_from_slice(&src);
+        return;
+    }
+    if dst[3] == 255 {
+        let sa_u = u32::from(sa);
+        let inv_sa = 255 - sa_u;
+        dst[0] = ((u32::from(src[0]) * sa_u + u32::from(dst[0]) * inv_sa + 127) / 255) as u8;
+        dst[1] = ((u32::from(src[1]) * sa_u + u32::from(dst[1]) * inv_sa + 127) / 255) as u8;
+        dst[2] = ((u32::from(src[2]) * sa_u + u32::from(dst[2]) * inv_sa + 127) / 255) as u8;
         return;
     }
 
-    let dst_alpha = dst[3] as f32 / 255.0;
+    let src_alpha = f32::from(sa) / 255.0;
+    let dst_alpha = f32::from(dst[3]) / 255.0;
     let out_alpha = src_alpha + dst_alpha * (1.0 - src_alpha);
 
     for channel in 0..3 {
-        let src_channel = src[channel] as f32 / 255.0;
-        let dst_channel = dst[channel] as f32 / 255.0;
+        let src_channel = f32::from(src[channel]) / 255.0;
+        let dst_channel = f32::from(dst[channel]) / 255.0;
         let out_channel = if out_alpha == 0.0 {
             0.0
         } else {

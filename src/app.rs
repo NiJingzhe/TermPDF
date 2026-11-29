@@ -1,10 +1,11 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::io;
-use std::io::Write;
+use std::ffi::OsStr;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{
@@ -18,16 +19,20 @@ use ratatui::DefaultTerminal;
 use ratatui::layout::Rect;
 
 use crate::document::{Document, LinkTarget, PageLink, PdfRect};
-use crate::kitty::{KittyTransport, RendererState, wrap_command_for_transport};
+use crate::kitty::{
+    KittyPageCrop, KittyTransport, LayeredRendererState, RendererState, wrap_command_for_transport,
+};
 use crate::marks::{MarkStore, NamedMark, default_marks_path};
 use crate::pdf::{PdfBackend, PdfSession};
 use crate::platform::{kitty_transport, likely_supports_kitty_graphics};
 use crate::reference::DocumentRef;
 use crate::render::{
-    CellPixels, DocumentLayout, DocumentLayoutPage, FollowTag, FrameOffsets, PageRenderPlan,
-    ViewportOffset, ViewportPixels, build_document_layout, build_page_render_plan,
-    build_visible_page_plans, compose_visible_page_frame, compose_visible_page_frame_with_offsets,
-    current_page_for_scroll, follow_tag_badge_size, viewport_pixels,
+    CellPixels, DocumentLayout, DocumentLayoutPage, FollowTag, FrameOffsets, PageBitmapKey,
+    PageOverlayFrame, PageRenderPlan, ViewportOffset, ViewportPixels, build_document_layout,
+    build_page_render_plan, build_visible_page_plans, cell_pixels_known,
+    compose_page_overlay_frame, compose_visible_page_frame,
+    compose_visible_page_frame_with_offsets, current_page_for_scroll, follow_tag_badge_size,
+    viewport_pixels,
 };
 use crate::search::{DocumentIndex, SearchMatch};
 use crate::ui::{render, viewport_area};
@@ -247,8 +252,18 @@ pub struct VisibleFollowHint {
 }
 
 #[derive(Clone, Debug)]
+struct CachedDocumentLayout {
+    doc_generation: u64,
+    viewport_height: u32,
+    zoom_percent: u16,
+    layout: Arc<DocumentLayout>,
+}
+
+#[derive(Clone, Debug)]
 pub struct App {
     document: Document,
+    doc_generation: u64,
+    layout_cache: RefCell<Option<CachedDocumentLayout>>,
     index: DocumentIndex,
     pdf_path: Option<PathBuf>,
     zoom_percent: u16,
@@ -296,8 +311,13 @@ pub fn run(
     options: RunOptions,
 ) -> io::Result<()> {
     let mut renderer_state = RendererState::default();
-    let mut needs_redraw = true;
+    let mut layered_renderer = LayeredRendererState::default();
+    let mut needs_tui_redraw = true;
     let mut outline_open_prev = false;
+    let mut cached_window: Option<terminal::WindowSize> = None;
+    let mut last_image_key: Option<(u64, Rect, (u16, u16, u16, u16), Option<usize>)> = None;
+    let allow_kitty_crop =
+        std::env::var_os("TERMPDF_KITTY_CROP").as_deref() != Some(OsStr::new("0"));
     let mut watch_state = if options.watch_mode {
         Some(FileWatchState::from_session(session))
     } else {
@@ -326,34 +346,63 @@ pub fn run(
 
     let run_result = (|| -> io::Result<()> {
         while !app.should_quit {
-            if needs_redraw {
+            if needs_tui_redraw {
                 let completed = terminal.draw(|frame| render(frame, app))?;
 
                 let overlay_area = viewport_area(completed.area, app.mode() == Mode::Presentation);
                 if app.kitty_supported() {
                     let outline_open = app.outline_visible();
+                    let window = match cached_window.as_ref() {
+                        Some(window) => clone_window_size(window),
+                        None => {
+                            let window = terminal::window_size()?;
+                            cached_window = Some(clone_window_size(&window));
+                            window
+                        }
+                    };
+                    let use_crop_layer = allow_kitty_crop && cell_pixels_known(&window);
+
                     if outline_open && !outline_open_prev {
-                        // Drop placed page images so the outline panel renders over a clean screen.
-                        let mut stdout = io::stdout().lock();
+                        let stdout = io::stdout();
+                        let mut writer = BufWriter::new(stdout.lock());
+                        if use_crop_layer {
+                            layered_renderer.hide_placements(transport, &mut writer)?;
+                        }
                         for command in renderer_state.clear_commands() {
                             let command = wrap_command_for_transport(&command, transport);
-                            stdout.write_all(command.as_bytes())?;
+                            writer.write_all(command.as_bytes())?;
                         }
-                        stdout.flush()?;
+                        writer.flush()?;
                     }
                     if !outline_open {
-                        maybe_render_page_images(
-                            app,
-                            session,
+                        let window_key = (window.width, window.height, window.columns, window.rows);
+                        let image_key = (
+                            app.render_nonce,
                             overlay_area,
-                            &mut renderer_state,
-                            transport,
-                        )?;
+                            window_key,
+                            app.presentation_page,
+                        );
+                        if outline_open_prev || last_image_key != Some(image_key) {
+                            maybe_render_page_images(
+                                app,
+                                session,
+                                overlay_area,
+                                clone_window_size(&window),
+                                use_crop_layer,
+                                &mut renderer_state,
+                                &mut layered_renderer,
+                                transport,
+                            )?;
+                            last_image_key = Some(image_key);
+                            if app.presentation_page.is_none() && !event::poll(Duration::ZERO)? {
+                                prewarm_adjacent_page(app, session, overlay_area, window);
+                            }
+                        }
                     }
                     outline_open_prev = outline_open;
                 }
 
-                needs_redraw = false;
+                needs_tui_redraw = false;
             }
 
             if let Some(watch_state) = watch_state.as_mut()
@@ -363,22 +412,36 @@ pub fn run(
                     reloaded.document,
                     Some(reloaded.source_sha256),
                 );
-                needs_redraw = true;
+                needs_tui_redraw = true;
                 continue;
             }
 
             if options.watch_mode {
                 if event::poll(WATCH_POLL_INTERVAL)? {
                     let first = event::read()?;
-                    app.handle_events(read_event_batch(first)?);
-                    fulfill_pending_image_copy(app, session);
-                    needs_redraw = true;
+                    let batch = read_event_batch(first)?;
+                    let (saw_meaningful, saw_resize) = inspect_event_batch(&batch);
+                    if saw_resize {
+                        cached_window = None;
+                    }
+                    app.handle_events(batch);
+                    let copied = fulfill_pending_image_copy(app, session);
+                    if saw_meaningful || saw_resize || copied {
+                        needs_tui_redraw = true;
+                    }
                 }
             } else {
                 let first = event::read()?;
-                app.handle_events(read_event_batch(first)?);
-                fulfill_pending_image_copy(app, session);
-                needs_redraw = true;
+                let batch = read_event_batch(first)?;
+                let (saw_meaningful, saw_resize) = inspect_event_batch(&batch);
+                if saw_resize {
+                    cached_window = None;
+                }
+                app.handle_events(batch);
+                let copied = fulfill_pending_image_copy(app, session);
+                if saw_meaningful || saw_resize || copied {
+                    needs_tui_redraw = true;
+                }
             }
         }
         Ok(())
@@ -386,12 +449,14 @@ pub fn run(
 
     let cleanup_result = (|| -> io::Result<()> {
         if app.kitty_supported() {
-            let mut stdout = io::stdout().lock();
+            let stdout = io::stdout();
+            let mut writer = BufWriter::new(stdout.lock());
+            layered_renderer.clear_all(transport, &mut writer)?;
             for command in renderer_state.clear_commands() {
                 let command = wrap_command_for_transport(&command, transport);
-                stdout.write_all(command.as_bytes())?;
+                writer.write_all(command.as_bytes())?;
             }
-            stdout.flush()?;
+            writer.flush()?;
         }
         Ok(())
     })();
@@ -402,15 +467,46 @@ pub fn run(
     }
 }
 
-fn fulfill_pending_image_copy(app: &mut App, session: &PdfSession) {
+fn inspect_event_batch(events: &[Event]) -> (bool, bool) {
+    let mut saw_meaningful = false;
+    let mut saw_resize = false;
+    for event in events {
+        match event {
+            Event::Resize(_, _) => {
+                saw_resize = true;
+                saw_meaningful = true;
+            }
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                saw_meaningful = true;
+            }
+            Event::Mouse(mouse)
+                if matches!(
+                    mouse.kind,
+                    MouseEventKind::Down(MouseButton::Left)
+                        | MouseEventKind::ScrollUp
+                        | MouseEventKind::ScrollDown
+                        | MouseEventKind::ScrollLeft
+                        | MouseEventKind::ScrollRight
+                ) =>
+            {
+                saw_meaningful = true;
+            }
+            _ => {}
+        }
+    }
+    (saw_meaningful, saw_resize)
+}
+
+fn fulfill_pending_image_copy(app: &mut App, session: &PdfSession) -> bool {
     let Some((page, image)) = app.pending_image_copy.take() else {
-        return;
+        return false;
     };
 
     match session.extract_image_png(page, image) {
         Ok(png) => app.complete_image_copy(&png),
         Err(error) => app.status = format!("image copy failed: {error}"),
     }
+    true
 }
 
 fn read_event_batch(first: Event) -> io::Result<Vec<Event>> {
@@ -466,16 +562,32 @@ fn maybe_reload_document(
     }))
 }
 
+fn clone_window_size(window: &terminal::WindowSize) -> terminal::WindowSize {
+    terminal::WindowSize {
+        rows: window.rows,
+        columns: window.columns,
+        width: window.width,
+        height: window.height,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn maybe_render_page_images(
     app: &mut App,
     session: &mut PdfSession,
     image_area: Rect,
+    window: terminal::WindowSize,
+    use_crop_layer: bool,
     renderer_state: &mut RendererState,
+    layered_renderer: &mut LayeredRendererState,
     transport: KittyTransport,
 ) -> io::Result<()> {
-    let window = terminal::window_size()?;
     let viewport = viewport_pixels(image_area, window);
     app.update_viewport(viewport);
+
+    if use_crop_layer {
+        return render_layered_kitty_images(app, session, viewport, layered_renderer, transport);
+    }
 
     let frames = if let Some(page_index) = app.presentation_page {
         build_presentation_frame(app, session, viewport, page_index)?
@@ -485,15 +597,302 @@ fn maybe_render_page_images(
         build_document_frames(app, session, viewport)?
     };
 
-    let mut stdout = io::stdout().lock();
+    let stdout = io::stdout();
+    let mut writer = BufWriter::new(stdout.lock());
     for command in renderer_state.prepare_commands(&frames) {
         let command = wrap_command_for_transport(&command, transport);
-        stdout.write_all(command.as_bytes())?;
+        writer.write_all(command.as_bytes())?;
     }
-    stdout.flush()?;
+    writer.flush()?;
     renderer_state.confirm_commands_written();
 
     Ok(())
+}
+
+fn render_layered_kitty_images(
+    app: &App,
+    session: &mut PdfSession,
+    viewport: ViewportPixels,
+    layered_renderer: &mut LayeredRendererState,
+    transport: KittyTransport,
+) -> io::Result<()> {
+    let dark_mode = app.dark_mode();
+    let mut crops_data: Vec<(
+        PageBitmapKey,
+        Arc<[u8]>,
+        u32,
+        u32,
+        u32,
+        u32,
+        u16,
+        u16,
+        u16,
+        u16,
+    )> = Vec::new();
+    let mut overlays: Vec<PageOverlayFrame> = Vec::new();
+
+    if let Some(page_index) = app.presentation_page {
+        let page_bbox = app.document().pages[page_index].bbox;
+        if let Some(plan) = build_page_render_plan(
+            page_index,
+            page_bbox,
+            viewport,
+            app.zoom_factor(),
+            ViewportOffset::default(),
+        ) {
+            let rgba = session
+                .render_page_bitmap(page_index, plan.bitmap_width, plan.bitmap_height, dark_mode)
+                .map_err(io::Error::other)?;
+            let visible_w = plan
+                .crop_width
+                .min(plan.bitmap_width.saturating_sub(plan.crop_x));
+            let visible_h = plan
+                .crop_height
+                .min(plan.bitmap_height.saturating_sub(plan.crop_y));
+            let frame_w =
+                u32::from(plan.placement_columns.max(1)) * u32::from(viewport.cell.width.max(1));
+            let frame_h =
+                u32::from(plan.placement_rows.max(1)) * u32::from(viewport.cell.height.max(1));
+            let off_x_px = frame_w.saturating_sub(visible_w) / 2;
+            let off_y_px = frame_h.saturating_sub(visible_h) / 2;
+            let cell_w = u32::from(viewport.cell.width.max(1));
+            let cell_h = u32::from(viewport.cell.height.max(1));
+            let placement_col = plan.placement_col + (off_x_px / cell_w) as u16;
+            let placement_row = plan.placement_row + (off_y_px / cell_h) as u16;
+            let frame_offset_x = (off_x_px % cell_w) as u16;
+            let frame_offset_y = (off_y_px % cell_h) as u16;
+
+            crops_data.push((
+                PageBitmapKey {
+                    page_index,
+                    bitmap_width: plan.bitmap_width,
+                    bitmap_height: plan.bitmap_height,
+                    dark_mode,
+                },
+                rgba,
+                plan.crop_x,
+                plan.crop_y,
+                visible_w,
+                visible_h,
+                placement_col,
+                placement_row,
+                frame_offset_x,
+                frame_offset_y,
+            ));
+
+            if let Some(overlay) = build_overlay_for_page(
+                app,
+                page_index,
+                plan.bitmap_width,
+                plan.bitmap_height,
+                plan.crop_x,
+                plan.crop_y,
+                visible_w,
+                visible_h,
+                placement_col,
+                placement_row,
+                frame_offset_x,
+                frame_offset_y,
+                page_bbox,
+                viewport.cell,
+            ) {
+                overlays.push(overlay);
+            }
+        }
+    } else {
+        let layout = app.document_layout_for(viewport);
+        let plans = build_visible_page_plans(&layout, viewport, app.viewport_offset());
+        crops_data.reserve(plans.len());
+
+        for plan in plans {
+            let page_bbox = app.document().pages[plan.page_index].bbox;
+            let rgba = session
+                .render_page_bitmap(
+                    plan.page_index,
+                    plan.bitmap_width,
+                    plan.bitmap_height,
+                    dark_mode,
+                )
+                .map_err(io::Error::other)?;
+            crops_data.push((
+                PageBitmapKey {
+                    page_index: plan.page_index,
+                    bitmap_width: plan.bitmap_width,
+                    bitmap_height: plan.bitmap_height,
+                    dark_mode,
+                },
+                rgba,
+                plan.crop_x,
+                plan.crop_y,
+                plan.crop_width,
+                plan.crop_height,
+                plan.placement_col,
+                plan.placement_row,
+                plan.frame_offset_x,
+                plan.frame_offset_y,
+            ));
+
+            if let Some(overlay) = build_overlay_for_page(
+                app,
+                plan.page_index,
+                plan.bitmap_width,
+                plan.bitmap_height,
+                plan.crop_x,
+                plan.crop_y,
+                plan.crop_width,
+                plan.crop_height,
+                plan.placement_col,
+                plan.placement_row,
+                plan.frame_offset_x,
+                plan.frame_offset_y,
+                page_bbox,
+                viewport.cell,
+            ) {
+                overlays.push(overlay);
+            }
+        }
+    }
+
+    let crops = crops_data
+        .iter()
+        .map(
+            |(
+                key,
+                rgba,
+                crop_x,
+                crop_y,
+                crop_width,
+                crop_height,
+                placement_col,
+                placement_row,
+                frame_offset_x,
+                frame_offset_y,
+            )| KittyPageCrop {
+                key: *key,
+                rgba,
+                crop_x: *crop_x,
+                crop_y: *crop_y,
+                crop_width: *crop_width,
+                crop_height: *crop_height,
+                placement_col: *placement_col,
+                placement_row: *placement_row,
+                frame_offset_x: *frame_offset_x,
+                frame_offset_y: *frame_offset_y,
+            },
+        )
+        .collect::<Vec<_>>();
+
+    let stdout = io::stdout();
+    let mut writer = BufWriter::new(stdout.lock());
+    layered_renderer.write_frame(&crops, &overlays, transport, &mut writer)?;
+    writer.flush()?;
+    layered_renderer.confirm_commands_written();
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_overlay_for_page(
+    app: &App,
+    page_index: usize,
+    bitmap_width: u32,
+    bitmap_height: u32,
+    crop_x: u32,
+    crop_y: u32,
+    visible_width: u32,
+    visible_height: u32,
+    placement_col: u16,
+    placement_row: u16,
+    frame_offset_x: u16,
+    frame_offset_y: u16,
+    page_bbox: PdfRect,
+    cell: CellPixels,
+) -> Option<PageOverlayFrame> {
+    let passive_highlights = if app.highlight_search() {
+        app.match_bounds_for_page(page_index)
+    } else {
+        Vec::new()
+    };
+    let active_highlight = if app.highlight_search() {
+        app.active_match_bounds_for_page(page_index)
+    } else {
+        None
+    };
+    let follow_tags = app.follow_tags_for_page(page_index);
+    let selection_highlights = app.selection_bounds_for_page(page_index);
+    let cursor_highlight = app.cursor_bounds_for_page(page_index);
+
+    if passive_highlights.is_empty()
+        && active_highlight.is_none()
+        && follow_tags.is_empty()
+        && selection_highlights.is_empty()
+        && cursor_highlight.is_none()
+    {
+        return None;
+    }
+
+    compose_page_overlay_frame(
+        page_index,
+        bitmap_width,
+        bitmap_height,
+        crop_x,
+        crop_y,
+        visible_width,
+        visible_height,
+        placement_col,
+        placement_row,
+        frame_offset_x,
+        frame_offset_y,
+        page_bbox,
+        cell,
+        &passive_highlights,
+        active_highlight,
+        &selection_highlights,
+        cursor_highlight,
+        &follow_tags,
+    )
+}
+
+fn prewarm_adjacent_page(
+    app: &App,
+    session: &mut PdfSession,
+    image_area: Rect,
+    window: terminal::WindowSize,
+) {
+    let page_count = app.document().page_count();
+    if page_count <= 1 {
+        return;
+    }
+    let viewport = viewport_pixels(image_area, window);
+    let layout = app.document_layout_for(viewport);
+    let current = current_page_for_scroll(&layout, app.viewport_offset().y, viewport.height);
+    let dark_mode = app.dark_mode();
+
+    for candidate in [current.checked_add(1), current.checked_sub(1)]
+        .into_iter()
+        .flatten()
+    {
+        if candidate >= page_count {
+            continue;
+        }
+        let Some(page_layout) = layout.pages.get(candidate) else {
+            continue;
+        };
+        let key = PageBitmapKey {
+            page_index: candidate,
+            bitmap_width: page_layout.bitmap_width,
+            bitmap_height: page_layout.bitmap_height,
+            dark_mode,
+        };
+        if !session.has_cached_bitmap(key) {
+            let _ = session.render_page_bitmap(
+                candidate,
+                page_layout.bitmap_width,
+                page_layout.bitmap_height,
+                dark_mode,
+            );
+            break;
+        }
+    }
 }
 
 fn build_document_frames(
@@ -664,6 +1063,8 @@ impl App {
             };
         let mut app = Self {
             document,
+            doc_generation: 0,
+            layout_cache: RefCell::new(None),
             index,
             pdf_path,
             zoom_percent: 100,
@@ -767,6 +1168,8 @@ impl App {
             });
 
         self.document = document;
+        self.doc_generation = self.doc_generation.wrapping_add(1);
+        self.layout_cache.borrow_mut().take();
         self.index = DocumentIndex::build(&self.document);
         let mut document_changed = true;
         let mark_reload_error = if let (Some(pdf_path), Some(marks_path)) =
@@ -1025,8 +1428,10 @@ impl App {
     }
 
     pub fn match_bounds_for_page(&self, page: usize) -> Vec<PdfRect> {
+        let start = self.matches.partition_point(|matched| matched.page < page);
+        let end = start + self.matches[start..].partition_point(|matched| matched.page == page);
         self.index
-            .selection_bounds_for_page_matches(&self.matches, page)
+            .selection_bounds_for_page_matches(&self.matches[start..end], page)
     }
 
     pub fn selection_bounds_for_page(&self, page: usize) -> Vec<PdfRect> {
@@ -1897,7 +2302,10 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 self.mode = Mode::Normal;
-                self.highlight_search = false;
+                if self.highlight_search {
+                    self.highlight_search = false;
+                    self.bump_render_nonce();
+                }
                 self.status = self.default_status();
             }
             KeyCode::Enter => self.submit_search(),
@@ -1996,6 +2404,7 @@ impl App {
                 self.follow_input.clear();
                 self.follow_hints.clear();
                 self.follow_cluster_rotations.clear();
+                self.bump_render_nonce();
                 self.status = self.default_status();
             }
             KeyCode::Char(' ') => {
@@ -2004,10 +2413,12 @@ impl App {
             }
             KeyCode::Backspace => {
                 self.follow_input.pop();
+                self.bump_render_nonce();
                 self.status = self.follow_status();
             }
             KeyCode::Char(ch) if ch.is_ascii_alphanumeric() => {
                 self.follow_input.push(ch.to_ascii_lowercase());
+                self.bump_render_nonce();
                 self.status = self.follow_status();
                 self.maybe_activate_follow_hint();
             }
@@ -2882,6 +3293,7 @@ impl App {
         self.follow_input.clear();
         self.follow_hints.clear();
         self.follow_cluster_rotations.clear();
+        self.bump_render_nonce();
         self.visual_anchor = None;
         self.focused_ref = None;
         self.text_cursor = None;
@@ -3238,6 +3650,7 @@ impl App {
         }
 
         self.mode = Mode::Follow;
+        self.bump_render_nonce();
         self.status = self.follow_status();
     }
 
@@ -3307,6 +3720,7 @@ impl App {
         self.follow_input.clear();
         self.follow_hints.clear();
         self.follow_cluster_rotations.clear();
+        self.bump_render_nonce();
 
         match link.target {
             LinkTarget::LocalDestination { page, x, y, .. } => {
@@ -3362,6 +3776,7 @@ impl App {
     fn enter_presentation_mode(&mut self) {
         self.presentation_page = Some(self.cursor_page());
         self.mode = Mode::Presentation;
+        self.bump_render_nonce();
         self.status = self.default_status();
     }
 
@@ -3372,6 +3787,7 @@ impl App {
 
         self.mode = Mode::Normal;
         self.move_to(page_index, 0);
+        self.bump_render_nonce();
     }
 
     fn advance_presentation(&mut self, delta: isize) {
@@ -3441,8 +3857,27 @@ impl App {
         })
     }
 
-    fn document_layout_for(&self, viewport: ViewportPixels) -> DocumentLayout {
-        build_document_layout(&self.document, viewport, self.zoom_factor())
+    fn document_layout_for(&self, viewport: ViewportPixels) -> Arc<DocumentLayout> {
+        if let Some(cached) = self.layout_cache.borrow().as_ref()
+            && cached.doc_generation == self.doc_generation
+            && cached.viewport_height == viewport.height
+            && cached.zoom_percent == self.zoom_percent
+        {
+            return Arc::clone(&cached.layout);
+        }
+
+        let layout = Arc::new(build_document_layout(
+            &self.document,
+            viewport,
+            self.zoom_factor(),
+        ));
+        *self.layout_cache.borrow_mut() = Some(CachedDocumentLayout {
+            doc_generation: self.doc_generation,
+            viewport_height: viewport.height,
+            zoom_percent: self.zoom_percent,
+            layout: Arc::clone(&layout),
+        });
+        layout
     }
 
     fn search_summary(&self) -> String {

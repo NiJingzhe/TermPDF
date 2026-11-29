@@ -3,6 +3,7 @@ use std::env;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use clap::Parser;
 use color_eyre::eyre::{OptionExt, Result, WrapErr, bail};
@@ -16,7 +17,10 @@ use crate::document::{
 use crate::pdfium_bundle::{
     bundled_pdfium_variant, packaged_pdfium_library_name, pdfium_extracted_dir,
 };
-use crate::render::{PageRenderCache, PageRenderPlan, RenderedPage};
+use crate::render::{
+    PageBitmapCache, PageBitmapKey, PageRenderCache, PageRenderPlan, RenderedPage,
+    invert_rgba_in_place,
+};
 
 const MAX_FRAGMENT_BASELINE_DELTA: f32 = 3.0;
 const MAX_FRAGMENT_HORIZONTAL_GAP: f32 = 16.0;
@@ -45,6 +49,7 @@ pub struct PdfSession {
     document: Document,
     pdf_document: PdfDocument<'static>,
     render_cache: PageRenderCache,
+    bitmap_cache: PageBitmapCache,
     pdf_path: PathBuf,
     source_sha256: String,
     source_size: u64,
@@ -219,6 +224,7 @@ impl PdfBackend {
             document,
             pdf_document,
             render_cache: PageRenderCache::default(),
+            bitmap_cache: PageBitmapCache::default(),
             pdf_path: path.to_path_buf(),
             source_sha256,
             source_size,
@@ -330,39 +336,97 @@ impl PdfSession {
         )
     }
 
+    pub fn has_cached_bitmap(&self, key: PageBitmapKey) -> bool {
+        self.bitmap_cache.contains(key)
+    }
+
+    pub fn render_page_bitmap(
+        &mut self,
+        page_index: usize,
+        bitmap_width: u32,
+        bitmap_height: u32,
+        dark_mode: bool,
+    ) -> Result<Arc<[u8]>> {
+        let key = PageBitmapKey {
+            page_index,
+            bitmap_width,
+            bitmap_height,
+            dark_mode,
+        };
+        if let Some(cached) = self.bitmap_cache.get(key) {
+            return Ok(cached);
+        }
+
+        if dark_mode {
+            let light_key = PageBitmapKey {
+                dark_mode: false,
+                ..key
+            };
+            if let Some(light_rgba) = self.bitmap_cache.peek(light_key) {
+                let mut inverted = light_rgba.to_vec();
+                invert_rgba_in_place(&mut inverted);
+                return Ok(self.bitmap_cache.insert(key, Arc::from(inverted)));
+            }
+        }
+
+        let page = self
+            .pdf_document
+            .pages()
+            .get(page_index as i32)
+            .wrap_err_with(|| format!("failed to load page {}", page_index + 1))?;
+
+        let bitmap = page
+            .render_with_config(
+                &PdfRenderConfig::new().set_target_size(bitmap_width as i32, bitmap_height as i32),
+            )
+            .wrap_err_with(|| format!("failed to render page {}", page_index + 1))?;
+        let mut rgba = bitmap.as_rgba_bytes();
+        let light_key = PageBitmapKey {
+            dark_mode: false,
+            ..key
+        };
+        if dark_mode {
+            self.bitmap_cache
+                .insert(light_key, Arc::from(rgba.as_slice()));
+            invert_rgba_in_place(&mut rgba);
+            Ok(self.bitmap_cache.insert(key, Arc::from(rgba)))
+        } else {
+            Ok(self.bitmap_cache.insert(light_key, Arc::from(rgba)))
+        }
+    }
+
     pub fn render_page(&mut self, plan: PageRenderPlan) -> Result<&RenderedPage> {
         let cache_key = plan.info();
+        if self.render_cache.contains(cache_key) {
+            return Ok(self
+                .render_cache
+                .get(cache_key)
+                .expect("render cache key exists"));
+        }
 
-        self.render_cache.get_or_insert_with(cache_key, || {
-            let page = self
-                .pdf_document
-                .pages()
-                .get(plan.page_index as i32)
-                .wrap_err_with(|| format!("failed to load page {}", plan.page_index + 1))?;
+        let rgba = self
+            .render_page_bitmap(
+                plan.page_index,
+                plan.bitmap_width,
+                plan.bitmap_height,
+                false,
+            )?
+            .to_vec();
 
-            let bitmap = page
-                .render_with_config(
-                    &PdfRenderConfig::new()
-                        .set_target_size(plan.bitmap_width as i32, plan.bitmap_height as i32),
-                )
-                .wrap_err_with(|| format!("failed to render page {}", plan.page_index + 1))?;
-            let rgba = bitmap.as_rgba_bytes();
-
-            Ok(RenderedPage {
-                page_index: cache_key.page_index,
-                placement_col: cache_key.placement_col,
-                placement_row: cache_key.placement_row,
-                bitmap_width: bitmap.width() as u32,
-                bitmap_height: bitmap.height() as u32,
-                crop_x: cache_key.crop_x,
-                crop_y: cache_key.crop_y,
-                crop_width: cache_key.crop_width,
-                crop_height: cache_key.crop_height,
-                placement_columns: cache_key.placement_columns,
-                placement_rows: cache_key.placement_rows,
-                rgba,
-            })
-        })
+        Ok(self.render_cache.insert(RenderedPage {
+            page_index: cache_key.page_index,
+            placement_col: cache_key.placement_col,
+            placement_row: cache_key.placement_row,
+            bitmap_width: cache_key.bitmap_width,
+            bitmap_height: cache_key.bitmap_height,
+            crop_x: cache_key.crop_x,
+            crop_y: cache_key.crop_y,
+            crop_width: cache_key.crop_width,
+            crop_height: cache_key.crop_height,
+            placement_columns: cache_key.placement_columns,
+            placement_rows: cache_key.placement_rows,
+            rgba,
+        }))
     }
 }
 

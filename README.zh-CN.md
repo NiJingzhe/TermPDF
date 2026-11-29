@@ -8,6 +8,13 @@ TermPDF 是一个终端 PDF 阅读器，使用 Rust、ratatui、PDFium 和 Kitty
 
 ## 更新日志
 
+### 0.5.1
+
+- 新增启动时 Kitty 图形协议运行时探测（`a=q`），在超时或无响应时回退到环境变量白名单。
+- 新增按页面尺寸与暗黑模式索引的 `PageBitmapCache`、`DocumentLayout` 缓存、`O(log N)` 页码与搜索匹配定位、整数 Alpha 混合、空闲相邻页预渲染，以及基于 `render_nonce` 与有效输入事件的按需重绘门控，避免滚动和无效事件触发重复的 PDFium 光栅化与整帧重建。
+- 新增 `LayeredRendererState` 分层 Kitty 渲染管线：整页以 `f=24` RGB 仅上传一次，滚动时仅发送几十字节的 `a=p` 裁剪定位指令；翻页与开关大纲面板时通过 `d=i` 保留终端内已上传的页面缓存；光标、选区、搜索高亮与 Follow 标签通过高 z-index 紧致包围盒 RGBA 遮罩独立刷新。
+- 将 Linux Release 构建切换为 `manylinux_2_28`（`glibc >= 2.28`），并补充 Linux（`x86_64`、`arm64`）Homebrew tap 安装支持。
+
 ### 0.5.0
 
 - 新增受限的 `:` 命令模式，可在已打开的 TUI 内跳转到稳定的页面、文本行、glyph、链接和图片 ref。
@@ -130,8 +137,8 @@ termpdf completions fish > ~/.config/fish/completions/termpdf.fish
 从 GitHub Releases 页面下载适合你平台的压缩包，然后解压：
 
 ```bash
-tar -xzf termpdf-0.5.0-x86_64-unknown-linux-gnu.tar.gz
-cd termpdf-0.5.0-x86_64-unknown-linux-gnu
+tar -xzf termpdf-0.5.1-x86_64-unknown-linux-gnu.tar.gz
+cd termpdf-0.5.1-x86_64-unknown-linux-gnu
 ./termpdf path/to/file.pdf
 ```
 
