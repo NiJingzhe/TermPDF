@@ -1,11 +1,13 @@
 use ratatui::layout::Rect;
 use termpdf::document::{Document, Page, PdfRect};
 use termpdf::render::{
-    ACTIVE_SEARCH_HIGHLIGHT_RGBA, CellPixels, FrameOffsets, OverlayPlacement, PageRenderCache,
-    PageRenderInfo, RenderedPage, SEARCH_HIGHLIGHT_RGBA, ViewportOffset, ViewportPixels,
-    build_document_layout, build_highlight_mask, build_page_render_plan, build_visible_page_plans,
-    compose_visible_page_frame, compose_visible_page_frame_with_offsets, current_page_for_scroll,
-    invert_rgba_in_place, viewport_pixels,
+    ACTIVE_SEARCH_HIGHLIGHT_RGBA, CellPixels, DocumentLayout, DocumentLayoutPage, FrameOffsets,
+    OverlayPlacement, PageBitmapCache, PageBitmapKey, PageRenderCache, PageRenderInfo,
+    RenderedPage, SEARCH_HIGHLIGHT_RGBA, ViewportOffset, ViewportPixels, build_document_layout,
+    build_highlight_mask, build_page_render_plan, build_visible_page_plans,
+    compose_page_overlay_frame, compose_visible_page_frame,
+    compose_visible_page_frame_with_offsets, current_page_for_scroll, invert_rgba_in_place,
+    viewport_pixels,
 };
 
 #[test]
@@ -912,4 +914,118 @@ fn compose_visible_page_frame_applies_selection_and_cursor_highlights() {
         &frame.rgba[outside_cursor_pixel..outside_cursor_pixel + 4],
         &[10, 20, 30, 255]
     );
+}
+
+#[test]
+fn compose_page_overlay_frame_returns_none_when_no_overlays_visible() {
+    let overlay = compose_page_overlay_frame(
+        0,
+        200,
+        400,
+        0,
+        0,
+        200,
+        200,
+        1,
+        1,
+        0,
+        0,
+        PdfRect::new(0.0, 0.0, 200.0, 400.0),
+        CellPixels {
+            width: 10,
+            height: 20,
+        },
+        &[PdfRect::new(10.0, 10.0, 20.0, 20.0)], // outside crop_y=0..200 (near bottom y=10..30 => top=370..390)
+        None,
+        &[],
+        None,
+        &[],
+    );
+    assert!(overlay.is_none());
+}
+
+#[test]
+fn compose_page_overlay_frame_tight_crops_around_cursor() {
+    let overlay = compose_page_overlay_frame(
+        0,
+        200,
+        200,
+        0,
+        0,
+        200,
+        200,
+        2,
+        3,
+        4,
+        6,
+        PdfRect::new(0.0, 0.0, 200.0, 200.0),
+        CellPixels {
+            width: 10,
+            height: 20,
+        },
+        &[],
+        None,
+        &[],
+        Some(PdfRect::new(25.0, 170.0, 12.0, 15.0)), // y=170..185 => screen top=15..30
+        &[],
+    )
+    .expect("cursor overlay should be built");
+
+    assert_eq!(overlay.width, 12);
+    assert_eq!(overlay.height, 15);
+    assert_eq!(overlay.rgba.len(), 12 * 15 * 4);
+    // screen_x = 2*10 + 4 + 25 = 49 => col=4, offset_x=9
+    // screen_y = 3*20 + 6 + 15 = 81 => row=4, offset_y=1
+    assert_eq!(overlay.placement_col, 4);
+    assert_eq!(overlay.offset_x, 9);
+    assert_eq!(overlay.placement_row, 4);
+    assert_eq!(overlay.offset_y, 1);
+}
+
+#[test]
+fn current_page_for_scroll_binary_search_matches_large_layout() {
+    let pages = (0..50)
+        .map(|i| DocumentLayoutPage {
+            page_index: i,
+            doc_y: i as u32 * 524,
+            bitmap_width: 400,
+            bitmap_height: 500,
+        })
+        .collect();
+    let layout = DocumentLayout {
+        pages,
+        total_height: 50 * 524 - 24,
+    };
+
+    assert_eq!(current_page_for_scroll(&layout, 0, 500), 0);
+    assert_eq!(current_page_for_scroll(&layout, 25 * 524, 500), 25);
+    assert_eq!(current_page_for_scroll(&layout, 49 * 524, 500), 49);
+}
+
+#[test]
+fn page_bitmap_cache_evicts_lru_and_hits_on_touch() {
+    let mut cache = PageBitmapCache::with_capacity(2);
+    let k0 = PageBitmapKey {
+        page_index: 0,
+        bitmap_width: 10,
+        bitmap_height: 10,
+        dark_mode: false,
+    };
+    let k1 = PageBitmapKey {
+        page_index: 1,
+        ..k0
+    };
+    let k2 = PageBitmapKey {
+        page_index: 2,
+        ..k0
+    };
+    cache.insert(k0, std::sync::Arc::from(vec![0u8; 4]));
+    cache.insert(k1, std::sync::Arc::from(vec![1u8; 4]));
+    // Touch k0 so k1 becomes LRU.
+    assert!(cache.get(k0).is_some());
+    cache.insert(k2, std::sync::Arc::from(vec![2u8; 4]));
+
+    assert!(cache.contains(k0));
+    assert!(!cache.contains(k1));
+    assert!(cache.contains(k2));
 }

@@ -1,10 +1,11 @@
 use termpdf::kitty::{
-    HighlightRendererState, KittyImageIds, KittyProbeResult, KittyTransport, RendererState,
-    encode_delete_image, encode_positioned_put_existing_image, encode_probe_query,
-    encode_put_existing_image, encode_transmit_and_display, encode_transmit_only,
-    parse_probe_response, wrap_command_for_transport,
+    HighlightRendererState, KittyImageIds, KittyPageCrop, KittyProbeResult, KittyTransport,
+    LayeredRendererState, RendererState, encode_delete_image, encode_positioned_put_existing_image,
+    encode_probe_query, encode_put_existing_image, encode_transmit_and_display,
+    encode_transmit_only, parse_probe_response, wrap_command_for_transport,
+    write_wrapped_kitty_sequence,
 };
-use termpdf::render::RenderedPage;
+use termpdf::render::{PageBitmapKey, PageOverlayFrame, RenderedPage};
 
 fn rendered_page(bytes: Vec<u8>) -> RenderedPage {
     RenderedPage {
@@ -513,5 +514,200 @@ fn parses_unsupported_when_only_device_attributes_arrive() {
     assert_eq!(
         parse_probe_response(response, 77),
         KittyProbeResult::Unsupported
+    );
+}
+
+#[test]
+fn layered_renderer_transmits_once_and_only_sends_put_crop_on_scroll() {
+    let mut state = LayeredRendererState::default();
+    let rgba = vec![200u8; 600 * 800 * 4];
+    let key = PageBitmapKey {
+        page_index: 0,
+        bitmap_width: 600,
+        bitmap_height: 800,
+        dark_mode: false,
+    };
+
+    let mut first_out = Vec::new();
+    state
+        .write_frame(
+            &[KittyPageCrop {
+                key,
+                rgba: &rgba,
+                crop_x: 0,
+                crop_y: 0,
+                crop_width: 600,
+                crop_height: 400,
+                placement_col: 1,
+                placement_row: 1,
+                frame_offset_x: 0,
+                frame_offset_y: 0,
+            }],
+            &[],
+            KittyTransport::Direct,
+            &mut first_out,
+        )
+        .unwrap();
+    state.confirm_commands_written();
+    let first_str = String::from_utf8(first_out).unwrap();
+    assert!(first_str.contains("a=t,q=2,i=1,f=24,s=600,v=800,o=z"));
+    assert!(
+        first_str.contains("\x1b[2;2H\x1b_Ga=p,q=2,i=1,p=1,x=0,y=0,w=600,h=400,X=0,Y=0,C=1,z=")
+    );
+
+    let mut second_out = Vec::new();
+    state
+        .write_frame(
+            &[KittyPageCrop {
+                key,
+                rgba: &rgba,
+                crop_x: 0,
+                crop_y: 48,
+                crop_width: 600,
+                crop_height: 400,
+                placement_col: 1,
+                placement_row: 1,
+                frame_offset_x: 2,
+                frame_offset_y: 4,
+            }],
+            &[],
+            KittyTransport::Direct,
+            &mut second_out,
+        )
+        .unwrap();
+    state.confirm_commands_written();
+    let second_str = String::from_utf8(second_out).unwrap();
+    assert!(!second_str.contains("a=t"));
+    assert_eq!(
+        second_str,
+        "\x1b[2;2H\x1b_Ga=p,q=2,i=1,p=1,x=0,y=48,w=600,h=400,X=2,Y=4,C=1,z=-1000000000\x1b\\"
+    );
+}
+
+#[test]
+fn layered_renderer_updates_overlay_without_retransmitting_base_page() {
+    let mut state = LayeredRendererState::default();
+    let rgba = vec![255u8; 200 * 200 * 4];
+    let key = PageBitmapKey {
+        page_index: 0,
+        bitmap_width: 200,
+        bitmap_height: 200,
+        dark_mode: false,
+    };
+    let page = KittyPageCrop {
+        key,
+        rgba: &rgba,
+        crop_x: 0,
+        crop_y: 0,
+        crop_width: 200,
+        crop_height: 200,
+        placement_col: 1,
+        placement_row: 1,
+        frame_offset_x: 0,
+        frame_offset_y: 0,
+    };
+
+    let mut out1 = Vec::new();
+    state
+        .write_frame(&[page], &[], KittyTransport::Direct, &mut out1)
+        .unwrap();
+    state.confirm_commands_written();
+
+    let mut out2 = Vec::new();
+    state
+        .write_frame(
+            &[page],
+            &[PageOverlayFrame {
+                page_index: 0,
+                placement_col: 3,
+                placement_row: 4,
+                offset_x: 1,
+                offset_y: 2,
+                width: 10,
+                height: 20,
+                rgba: vec![120u8; 10 * 20 * 4],
+            }],
+            KittyTransport::Direct,
+            &mut out2,
+        )
+        .unwrap();
+    state.confirm_commands_written();
+
+    let out2_str = String::from_utf8(out2).unwrap();
+    assert!(!out2_str.contains("i=1,"));
+    assert!(out2_str.contains("a=t,q=2,i=2,f=32,s=10,v=20,o=z"));
+    assert!(out2_str.contains("\x1b[5;4H\x1b_Ga=p,q=2,i=2,p=10001,X=1,Y=2,C=1,z=-500000000"));
+}
+
+#[test]
+fn layered_renderer_hides_placement_on_leave_and_reuses_cached_image_on_return() {
+    let mut state = LayeredRendererState::default();
+    let rgba = vec![255u8; 100 * 100 * 4];
+    let key = PageBitmapKey {
+        page_index: 0,
+        bitmap_width: 100,
+        bitmap_height: 100,
+        dark_mode: false,
+    };
+    let page = KittyPageCrop {
+        key,
+        rgba: &rgba,
+        crop_x: 0,
+        crop_y: 0,
+        crop_width: 100,
+        crop_height: 100,
+        placement_col: 0,
+        placement_row: 0,
+        frame_offset_x: 0,
+        frame_offset_y: 0,
+    };
+
+    let mut buf = Vec::new();
+    state
+        .write_frame(&[page], &[], KittyTransport::Direct, &mut buf)
+        .unwrap();
+    state.confirm_commands_written();
+
+    buf.clear();
+    state
+        .write_frame(&[], &[], KittyTransport::Direct, &mut buf)
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(buf.clone()).unwrap(),
+        "\x1b_Ga=d,d=i,q=2,i=1,p=1\x1b\\"
+    );
+
+    buf.clear();
+    state
+        .write_frame(&[page], &[], KittyTransport::Direct, &mut buf)
+        .unwrap();
+    let return_str = String::from_utf8(buf.clone()).unwrap();
+    assert!(!return_str.contains("a=t"));
+    assert!(return_str.contains("a=p,q=2,i=1,p=1"));
+
+    buf.clear();
+    state.clear_all(KittyTransport::Direct, &mut buf).unwrap();
+    assert_eq!(
+        String::from_utf8(buf).unwrap(),
+        "\x1b_Ga=d,d=I,q=2,i=1\x1b\\"
+    );
+}
+
+#[test]
+fn write_wrapped_kitty_sequence_matches_tmux_passthrough_format() {
+    let mut out = Vec::new();
+    write_wrapped_kitty_sequence(
+        &mut out,
+        KittyTransport::TmuxPassthrough {
+            pane_left: 20,
+            pane_top: 3,
+        },
+        Some((5, 11)),
+        b"a=p,q=2,i=1,p=1",
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "\x1bPtmux;\x1b\x1b7\x1b\x1b[8;31H\x1b\x1b_Ga=p,q=2,i=1,p=1\x1b\x1b\\\x1b\x1b8\x1b\\"
     );
 }

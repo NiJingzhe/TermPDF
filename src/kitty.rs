@@ -2,16 +2,19 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use flate2::{Compression, write::ZlibEncoder};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::io::{IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::time::{Duration, Instant};
 
-use crate::render::RenderedPage;
+use crate::render::{PageBitmapKey, PageOverlayFrame, RenderedPage};
 
 const ESCAPE_PREFIX: &str = "\x1b_G";
 const ESCAPE_SUFFIX: &str = "\x1b\\";
 const BASE64_CHUNK_SIZE: usize = 4096;
+const BASE_IMAGE_Z_INDEX: i32 = -1_000_000_000;
+const OVERLAY_IMAGE_Z_INDEX: i32 = -500_000_000;
+const TERMINAL_IMAGE_CACHE_CAPACITY: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KittyImageIds {
@@ -539,4 +542,537 @@ fn rgba_hash(bytes: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     bytes.hash(&mut hasher);
     hasher.finish()
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct KittyPageCrop<'a> {
+    pub key: PageBitmapKey,
+    pub rgba: &'a [u8],
+    pub crop_x: u32,
+    pub crop_y: u32,
+    pub crop_width: u32,
+    pub crop_height: u32,
+    pub placement_col: u16,
+    pub placement_row: u16,
+    pub frame_offset_x: u16,
+    pub frame_offset_y: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CropPlacementKey {
+    image_id: u32,
+    placement_col: u16,
+    placement_row: u16,
+    crop_x: u32,
+    crop_y: u32,
+    crop_width: u32,
+    crop_height: u32,
+    frame_offset_x: u16,
+    frame_offset_y: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OverlayPlacementKey {
+    placement_col: u16,
+    placement_row: u16,
+    offset_x: u16,
+    offset_y: u16,
+    width: u32,
+    height: u32,
+    rgba_hash: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct LayeredRendererState {
+    next_image_id: u32,
+    transmitted_pages: HashMap<PageBitmapKey, u32>,
+    transmitted_order: VecDeque<PageBitmapKey>,
+    active_page_placements: HashMap<usize, CropPlacementKey>,
+    active_overlays: HashMap<usize, (u32, OverlayPlacementKey)>,
+    allocated_image_ids: HashSet<u32>,
+    pending_delete_image_ids: HashSet<u32>,
+    rgb_scratch: Vec<u8>,
+    zlib_scratch: Vec<u8>,
+    b64_scratch: String,
+    cmd_scratch: Vec<u8>,
+}
+
+impl Default for LayeredRendererState {
+    fn default() -> Self {
+        Self {
+            next_image_id: 1,
+            transmitted_pages: HashMap::new(),
+            transmitted_order: VecDeque::new(),
+            active_page_placements: HashMap::new(),
+            active_overlays: HashMap::new(),
+            allocated_image_ids: HashSet::new(),
+            pending_delete_image_ids: HashSet::new(),
+            rgb_scratch: Vec::new(),
+            zlib_scratch: Vec::new(),
+            b64_scratch: String::new(),
+            cmd_scratch: Vec::new(),
+        }
+    }
+}
+
+impl LayeredRendererState {
+    pub fn write_frame(
+        &mut self,
+        pages: &[KittyPageCrop<'_>],
+        overlays: &[PageOverlayFrame],
+        transport: KittyTransport,
+        writer: &mut impl Write,
+    ) -> io::Result<()> {
+        // 1. Hide placements for pages no longer visible while keeping their bitmaps cached.
+        let stale_pages = self
+            .active_page_placements
+            .keys()
+            .copied()
+            .filter(|page_index| !pages.iter().any(|page| page.key.page_index == *page_index))
+            .collect::<Vec<_>>();
+        for page_index in stale_pages {
+            if let Some(prev) = self.active_page_placements.remove(&page_index) {
+                self.write_delete_placement(
+                    prev.image_id,
+                    page_index as u32 + 1,
+                    transport,
+                    writer,
+                )?;
+            }
+        }
+
+        // 2. Transmit any newly visible page bitmaps once (as RGB f=24, zlib compressed).
+        let mut page_image_ids = Vec::with_capacity(pages.len());
+        for page in pages {
+            let image_id = if let Some(&existing_id) = self.transmitted_pages.get(&page.key) {
+                self.touch_transmitted_page(page.key);
+                existing_id
+            } else {
+                let image_id = self.allocate_image_id();
+                self.write_transmit_rgb_from_rgba(
+                    image_id,
+                    page.key.bitmap_width,
+                    page.key.bitmap_height,
+                    page.rgba,
+                    transport,
+                    writer,
+                )?;
+                self.transmitted_pages.insert(page.key, image_id);
+                self.touch_transmitted_page(page.key);
+                image_id
+            };
+            page_image_ids.push(image_id);
+        }
+
+        // 3. Evict LRU transmitted bitmaps from terminal RAM when over capacity (never evict visible ones).
+        while self.transmitted_pages.len() > TERMINAL_IMAGE_CACHE_CAPACITY {
+            let Some(pos) = self
+                .transmitted_order
+                .iter()
+                .position(|key| !pages.iter().any(|page| page.key == *key))
+            else {
+                break;
+            };
+            let evicted_key = self
+                .transmitted_order
+                .remove(pos)
+                .expect("eviction position exists");
+            if let Some(evicted_id) = self.transmitted_pages.remove(&evicted_key) {
+                self.pending_delete_image_ids.insert(evicted_id);
+                self.write_delete_image(evicted_id, transport, writer)?;
+            }
+        }
+
+        // 4. Emit lightweight a=p crop placements for pages whose visible crop/position changed.
+        for (page, image_id) in pages.iter().zip(page_image_ids) {
+            if page.crop_width == 0 || page.crop_height == 0 {
+                continue;
+            }
+            let page_index = page.key.page_index;
+            let placement_id = page_index as u32 + 1;
+            let desired = CropPlacementKey {
+                image_id,
+                placement_col: page.placement_col,
+                placement_row: page.placement_row,
+                crop_x: page.crop_x,
+                crop_y: page.crop_y,
+                crop_width: page.crop_width,
+                crop_height: page.crop_height,
+                frame_offset_x: page.frame_offset_x,
+                frame_offset_y: page.frame_offset_y,
+            };
+
+            let prev = self.active_page_placements.get(&page_index).copied();
+            if prev == Some(desired) {
+                continue;
+            }
+            if let Some(prev_placement) = prev
+                && prev_placement.image_id != image_id
+                && !self
+                    .pending_delete_image_ids
+                    .contains(&prev_placement.image_id)
+            {
+                self.write_delete_placement(
+                    prev_placement.image_id,
+                    placement_id,
+                    transport,
+                    writer,
+                )?;
+            }
+
+            self.write_put_crop(
+                image_id,
+                placement_id,
+                desired,
+                BASE_IMAGE_Z_INDEX,
+                transport,
+                writer,
+            )?;
+            self.active_page_placements.insert(page_index, desired);
+        }
+
+        // 5. Update tight-bbox RGBA overlays (cursor, selection, search highlights, follow tags).
+        let stale_overlays = self
+            .active_overlays
+            .keys()
+            .copied()
+            .filter(|page_index| !overlays.iter().any(|ov| ov.page_index == *page_index))
+            .collect::<Vec<_>>();
+        for page_index in stale_overlays {
+            if let Some((old_id, _)) = self.active_overlays.remove(&page_index) {
+                self.pending_delete_image_ids.insert(old_id);
+                self.write_delete_image(old_id, transport, writer)?;
+            }
+        }
+
+        for overlay in overlays {
+            if overlay.width == 0 || overlay.height == 0 {
+                continue;
+            }
+            let desired = OverlayPlacementKey {
+                placement_col: overlay.placement_col,
+                placement_row: overlay.placement_row,
+                offset_x: overlay.offset_x,
+                offset_y: overlay.offset_y,
+                width: overlay.width,
+                height: overlay.height,
+                rgba_hash: rgba_hash(&overlay.rgba),
+            };
+            if let Some((_, current)) = self.active_overlays.get(&overlay.page_index)
+                && *current == desired
+            {
+                continue;
+            }
+
+            let overlay_id = self.allocate_image_id();
+            let placement_id = overlay.page_index as u32 + 10_001;
+            self.write_transmit_rgba(
+                overlay_id,
+                overlay.width,
+                overlay.height,
+                &overlay.rgba,
+                transport,
+                writer,
+            )?;
+            self.write_put_overlay(
+                overlay_id,
+                placement_id,
+                overlay.placement_col,
+                overlay.placement_row,
+                overlay.offset_x,
+                overlay.offset_y,
+                OVERLAY_IMAGE_Z_INDEX,
+                transport,
+                writer,
+            )?;
+
+            if let Some((prev_id, _)) = self
+                .active_overlays
+                .insert(overlay.page_index, (overlay_id, desired))
+            {
+                self.pending_delete_image_ids.insert(prev_id);
+                self.write_delete_image(prev_id, transport, writer)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn hide_placements(
+        &mut self,
+        transport: KittyTransport,
+        writer: &mut impl Write,
+    ) -> io::Result<()> {
+        let active_pages = self.active_page_placements.drain().collect::<Vec<_>>();
+        for (page_index, placement) in active_pages {
+            self.write_delete_placement(
+                placement.image_id,
+                page_index as u32 + 1,
+                transport,
+                writer,
+            )?;
+        }
+        let active_overlays = self.active_overlays.drain().collect::<Vec<_>>();
+        for (_, (overlay_id, _)) in active_overlays {
+            self.pending_delete_image_ids.insert(overlay_id);
+            self.write_delete_image(overlay_id, transport, writer)?;
+        }
+        Ok(())
+    }
+
+    pub fn confirm_commands_written(&mut self) {
+        for image_id in self.pending_delete_image_ids.drain() {
+            self.allocated_image_ids.remove(&image_id);
+        }
+    }
+
+    pub fn clear_all(
+        &mut self,
+        transport: KittyTransport,
+        writer: &mut impl Write,
+    ) -> io::Result<()> {
+        let ids = self.allocated_image_ids.drain().collect::<Vec<_>>();
+        for image_id in ids {
+            self.write_delete_image(image_id, transport, writer)?;
+        }
+        self.transmitted_pages.clear();
+        self.transmitted_order.clear();
+        self.active_page_placements.clear();
+        self.active_overlays.clear();
+        self.pending_delete_image_ids.clear();
+        Ok(())
+    }
+
+    fn allocate_image_id(&mut self) -> u32 {
+        let image_id = self.next_image_id;
+        self.next_image_id += 1;
+        self.allocated_image_ids.insert(image_id);
+        image_id
+    }
+
+    fn touch_transmitted_page(&mut self, key: PageBitmapKey) {
+        if self.transmitted_order.back() == Some(&key) {
+            return;
+        }
+        if let Some(pos) = self.transmitted_order.iter().position(|k| k == &key) {
+            self.transmitted_order.remove(pos);
+        }
+        self.transmitted_order.push_back(key);
+    }
+
+    fn write_transmit_rgb_from_rgba(
+        &mut self,
+        image_id: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        transport: KittyTransport,
+        writer: &mut impl Write,
+    ) -> io::Result<()> {
+        self.rgb_scratch.clear();
+        self.rgb_scratch.reserve((rgba.len() / 4) * 3);
+        for px in rgba.chunks_exact(4) {
+            self.rgb_scratch.extend_from_slice(&px[..3]);
+        }
+
+        self.zlib_scratch.clear();
+        let mut encoder =
+            ZlibEncoder::new(std::mem::take(&mut self.zlib_scratch), Compression::fast());
+        encoder.write_all(&self.rgb_scratch)?;
+        self.zlib_scratch = encoder.finish()?;
+
+        self.b64_scratch.clear();
+        STANDARD.encode_string(&self.zlib_scratch, &mut self.b64_scratch);
+
+        write_chunked_transmit(
+            &mut self.cmd_scratch,
+            image_id,
+            24,
+            width,
+            height,
+            self.b64_scratch.as_bytes(),
+            transport,
+            writer,
+        )
+    }
+
+    fn write_transmit_rgba(
+        &mut self,
+        image_id: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        transport: KittyTransport,
+        writer: &mut impl Write,
+    ) -> io::Result<()> {
+        self.zlib_scratch.clear();
+        let mut encoder =
+            ZlibEncoder::new(std::mem::take(&mut self.zlib_scratch), Compression::fast());
+        encoder.write_all(rgba)?;
+        self.zlib_scratch = encoder.finish()?;
+
+        self.b64_scratch.clear();
+        STANDARD.encode_string(&self.zlib_scratch, &mut self.b64_scratch);
+
+        write_chunked_transmit(
+            &mut self.cmd_scratch,
+            image_id,
+            32,
+            width,
+            height,
+            self.b64_scratch.as_bytes(),
+            transport,
+            writer,
+        )
+    }
+
+    fn write_put_crop(
+        &mut self,
+        image_id: u32,
+        placement_id: u32,
+        crop: CropPlacementKey,
+        z_index: i32,
+        transport: KittyTransport,
+        writer: &mut impl Write,
+    ) -> io::Result<()> {
+        self.cmd_scratch.clear();
+        write!(
+            &mut self.cmd_scratch,
+            "a=p,q=2,i={image_id},p={placement_id},x={},y={},w={},h={},X={},Y={},C=1,z={z_index}",
+            crop.crop_x,
+            crop.crop_y,
+            crop.crop_width,
+            crop.crop_height,
+            crop.frame_offset_x,
+            crop.frame_offset_y,
+        )?;
+        write_wrapped_kitty_sequence(
+            writer,
+            transport,
+            Some((crop.placement_row + 1, crop.placement_col + 1)),
+            &self.cmd_scratch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_put_overlay(
+        &mut self,
+        image_id: u32,
+        placement_id: u32,
+        placement_col: u16,
+        placement_row: u16,
+        offset_x: u16,
+        offset_y: u16,
+        z_index: i32,
+        transport: KittyTransport,
+        writer: &mut impl Write,
+    ) -> io::Result<()> {
+        self.cmd_scratch.clear();
+        write!(
+            &mut self.cmd_scratch,
+            "a=p,q=2,i={image_id},p={placement_id},X={offset_x},Y={offset_y},C=1,z={z_index}"
+        )?;
+        write_wrapped_kitty_sequence(
+            writer,
+            transport,
+            Some((placement_row + 1, placement_col + 1)),
+            &self.cmd_scratch,
+        )
+    }
+
+    fn write_delete_placement(
+        &mut self,
+        image_id: u32,
+        placement_id: u32,
+        transport: KittyTransport,
+        writer: &mut impl Write,
+    ) -> io::Result<()> {
+        self.cmd_scratch.clear();
+        write!(
+            &mut self.cmd_scratch,
+            "a=d,d=i,q=2,i={image_id},p={placement_id}"
+        )?;
+        write_wrapped_kitty_sequence(writer, transport, None, &self.cmd_scratch)
+    }
+
+    fn write_delete_image(
+        &mut self,
+        image_id: u32,
+        transport: KittyTransport,
+        writer: &mut impl Write,
+    ) -> io::Result<()> {
+        self.cmd_scratch.clear();
+        write!(&mut self.cmd_scratch, "a=d,d=I,q=2,i={image_id}")?;
+        write_wrapped_kitty_sequence(writer, transport, None, &self.cmd_scratch)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_chunked_transmit(
+    cmd_scratch: &mut Vec<u8>,
+    image_id: u32,
+    format: u8,
+    width: u32,
+    height: u32,
+    b64_payload: &[u8],
+    transport: KittyTransport,
+    writer: &mut impl Write,
+) -> io::Result<()> {
+    let chunks: Vec<&[u8]> = if b64_payload.is_empty() {
+        vec![&[]]
+    } else {
+        b64_payload.chunks(BASE64_CHUNK_SIZE).collect()
+    };
+    let last_idx = chunks.len() - 1;
+
+    for (index, chunk) in chunks.into_iter().enumerate() {
+        let has_more = usize::from(index < last_idx);
+        cmd_scratch.clear();
+        if index == 0 {
+            write!(
+                cmd_scratch,
+                "a=t,q=2,i={image_id},f={format},s={width},v={height},o=z,m={has_more};"
+            )?;
+        } else {
+            write!(cmd_scratch, "m={has_more},q=2;")?;
+        }
+        cmd_scratch.extend_from_slice(chunk);
+        write_wrapped_kitty_sequence(writer, transport, None, cmd_scratch)?;
+    }
+
+    Ok(())
+}
+
+pub fn write_wrapped_kitty_sequence(
+    writer: &mut impl Write,
+    transport: KittyTransport,
+    cursor_pos_1_based: Option<(u16, u16)>,
+    body: &[u8],
+) -> io::Result<()> {
+    match transport {
+        KittyTransport::Direct => {
+            if let Some((row, col)) = cursor_pos_1_based {
+                write!(writer, "\x1b[{row};{col}H")?;
+            }
+            writer.write_all(ESCAPE_PREFIX.as_bytes())?;
+            writer.write_all(body)?;
+            writer.write_all(ESCAPE_SUFFIX.as_bytes())
+        }
+        KittyTransport::TmuxPassthrough {
+            pane_left,
+            pane_top,
+        } => {
+            if let Some((row, col)) = cursor_pos_1_based {
+                let row = row.saturating_add(pane_top);
+                let col = col.saturating_add(pane_left);
+                write!(writer, "\x1bPtmux;\x1b\x1b7\x1b\x1b[{row};{col}H\x1b\x1b_G")?;
+                writer.write_all(body)?;
+                writer.write_all(b"\x1b\x1b\\\x1b\x1b8\x1b\\")
+            } else {
+                writer.write_all(b"\x1bPtmux;\x1b\x1b_G")?;
+                writer.write_all(body)?;
+                writer.write_all(b"\x1b\x1b\\\x1b\\")
+            }
+        }
+    }
 }
