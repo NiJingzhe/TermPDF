@@ -8,10 +8,54 @@ on:
 
 permissions:
   contents: write
+  checks: read
 
 jobs:
+  verify-ci:
+    name: Verify CI gate before release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify commit is on master
+        run: |
+          git fetch origin master
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
+            echo "error: commit $GITHUB_SHA is not on origin/master; merge into master before tagging a release" >&2
+            exit 1
+          fi
+      - name: Verify ci-pass succeeded for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs" --paginate > check_runs.json
+          python3 - check_runs.json "$GITHUB_SHA" <<'EOF'
+          import json, sys
+          with open(sys.argv[1]) as f:
+              text = f.read().strip()
+          # gh api --paginate may emit concatenated JSON objects across pages
+          decoder = json.JSONDecoder()
+          idx = 0
+          runs = []
+          while idx < len(text):
+              obj, idx = decoder.raw_decode(text, idx)
+              runs.extend(obj.get("check_runs", []))
+              while idx < len(text) and text[idx].isspace():
+                  idx += 1
+          sha = sys.argv[2]
+          ci_runs = [r for r in runs if r.get("name") == "ci-pass"]
+          if any(r.get("status") == "completed" and r.get("conclusion") == "success" for r in ci_runs):
+              print(f"Verified: ci-pass succeeded for {sha}")
+              sys.exit(0)
+          statuses = [(r.get("status"), r.get("conclusion")) for r in ci_runs]
+          sys.exit(f"error: ci-pass has not succeeded for {sha} (found: {statuses}). Wait for CI to pass on master before tagging.")
+          EOF
+
   build-macos-arm64:
-    runs-on: macos-14
+    needs:
+      - verify-ci
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Make scripts executable
@@ -39,6 +83,8 @@ jobs:
           files: dist/*.tar.gz
 
   build-linux:
+    needs:
+      - verify-ci
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -47,9 +93,11 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             pdfium_variant: linux-x64-glibc
             docker_platform: linux/amd64
+            docker_image: quay.io/pypa/manylinux_2_28_x86_64
           - target: aarch64-unknown-linux-gnu
             pdfium_variant: linux-arm64-glibc
             docker_platform: linux/arm64
+            docker_image: quay.io/pypa/manylinux_2_28_aarch64
     steps:
       - uses: actions/checkout@v4
       - name: Make scripts executable
@@ -58,7 +106,7 @@ jobs:
         uses: docker/setup-qemu-action@v3
       - name: Fetch Linux PDFium
         run: scripts/fetch_pdfium.sh "${{ matrix.pdfium_variant }}"
-      - name: Build Linux artifact in target container
+      - name: Build Linux artifact in manylinux_2_28 container
         run: |
           docker run --rm \
             --platform "${{ matrix.docker_platform }}" \
@@ -71,8 +119,21 @@ jobs:
             -v cargo-rustup:/cargo/rustup \
             -v cargo-git:/cargo/git \
             -w /workspace \
-            rust:1.89-bookworm \
-            bash -lc 'apt-get update && apt-get install -y curl ca-certificates build-essential pkg-config libssl-dev && curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal && . /cargo/env && rustup target add "$TARGET_TRIPLE" && cargo build --release --target "$TARGET_TRIPLE"'
+            "${{ matrix.docker_image }}" \
+            bash -euo pipefail -c 'curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal && . /cargo/env && rustup target add "$TARGET_TRIPLE" && cargo build --release --target "$TARGET_TRIPLE"'
+      - name: Verify Linux glibc compatibility
+        run: |
+          python3 - "target/${{ matrix.target }}/release/termpdf" <<'EOF'
+          import re, subprocess, sys
+          binary = sys.argv[1]
+          out = subprocess.check_output(["readelf", "-V", binary], text=True)
+          vers = sorted(
+              {tuple(int(x) for x in m.split(".")) for m in re.findall(r"GLIBC_(\d+(?:\.\d+)+)", out)}
+          )
+          print(f"{binary} GLIBC requirements: {['.'.join(map(str, v)) for v in vers]}")
+          if any(v > (2, 28) for v in vers):
+              sys.exit(f"error: {binary} requires GLIBC > 2.28")
+          EOF
       - name: Package Linux artifact
         run: |
           TERMPDF_RELEASE_VERSION="${GITHUB_REF_NAME#v}" scripts/package_release.sh \

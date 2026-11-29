@@ -76,7 +76,9 @@ TermPDF 是一个终端 PDF 阅读器，使用 Rust、ratatui、PDFium 和 Kitty
 yay -S tpdf
 ```
 
-### macOS
+### macOS / Linux（Homebrew）
+
+支持 macOS（`arm64`）与 Linux（`x86_64`、`arm64`）。
 
 Homebrew tap：
 
