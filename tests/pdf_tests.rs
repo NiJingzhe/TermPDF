@@ -401,6 +401,122 @@ fn cross_page_link_destinations_use_the_destination_page_transform() {
 }
 
 #[test]
+fn rotated_link_destinations_handle_optional_coordinates() {
+    let _pdfium_guard = pdfium_test_guard();
+    let Ok(backend) = PdfBackend::new(None) else {
+        eprintln!("skipping optional link coordinate test because PDFium is unavailable");
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let pdf_path = temp.path().join("optional-link-coordinates.pdf");
+    write_optional_link_coordinates_pdf(&pdf_path);
+
+    let session = backend.open_session(&pdf_path).unwrap();
+    let links = &session.document().pages[0].links;
+    assert_eq!(links.len(), 2, "{links:?}");
+
+    let y_only = links
+        .iter()
+        .find(|link| {
+            matches!(
+                &link.target,
+                LinkTarget::LocalDestination {
+                    page: 1,
+                    x: Some(_),
+                    y: None,
+                    ..
+                }
+            )
+        })
+        .expect("destination with only a source-page X coordinate");
+    match &y_only.target {
+        LinkTarget::LocalDestination { x, .. } => {
+            assert!((x.unwrap() - 200.0).abs() < 0.01, "{y_only:?}");
+        }
+        other => panic!("unexpected target: {other:?}"),
+    }
+
+    let x_only = links
+        .iter()
+        .find(|link| {
+            matches!(
+                &link.target,
+                LinkTarget::LocalDestination {
+                    page: 1,
+                    x: None,
+                    y: Some(_),
+                    ..
+                }
+            )
+        })
+        .expect("destination with only a source-page Y coordinate");
+    match &x_only.target {
+        LinkTarget::LocalDestination { y, .. } => {
+            assert!((y.unwrap() - 130.0).abs() < 0.01, "{x_only:?}");
+        }
+        other => panic!("unexpected target: {other:?}"),
+    }
+}
+
+#[test]
+fn rotated_270_link_destinations_handle_optional_coordinates() {
+    let _pdfium_guard = pdfium_test_guard();
+    let Ok(backend) = PdfBackend::new(None) else {
+        eprintln!("skipping 270-degree link coordinate test because PDFium is unavailable");
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let pdf_path = temp.path().join("optional-link-coordinates-270.pdf");
+    write_optional_link_coordinates_270_pdf(&pdf_path);
+
+    let session = backend.open_session(&pdf_path).unwrap();
+    let links = &session.document().pages[0].links;
+    assert_eq!(links.len(), 2, "{links:?}");
+
+    let y_only = links
+        .iter()
+        .find(|link| {
+            matches!(
+                &link.target,
+                LinkTarget::LocalDestination {
+                    page: 1,
+                    x: Some(_),
+                    y: None,
+                    ..
+                }
+            )
+        })
+        .expect("destination with only a source-page Y coordinate");
+    match &y_only.target {
+        LinkTarget::LocalDestination { x, .. } => {
+            assert!((x.unwrap() - 200.0).abs() < 0.01, "{y_only:?}");
+        }
+        other => panic!("unexpected target: {other:?}"),
+    }
+
+    let x_only = links
+        .iter()
+        .find(|link| {
+            matches!(
+                &link.target,
+                LinkTarget::LocalDestination {
+                    page: 1,
+                    x: None,
+                    y: Some(_),
+                    ..
+                }
+            )
+        })
+        .expect("destination with only a source-page X coordinate");
+    match &x_only.target {
+        LinkTarget::LocalDestination { y, .. } => {
+            assert!((y.unwrap() - 70.0).abs() < 0.01, "{x_only:?}");
+        }
+        other => panic!("unexpected target: {other:?}"),
+    }
+}
+
+#[test]
 fn extracts_short_spanning_heading_between_column_regions() {
     let _pdfium_guard = pdfium_test_guard();
     let Ok(backend) = PdfBackend::new(None) else {
@@ -485,6 +601,42 @@ fn write_cross_page_link_pdf(path: &Path) {
         pdf_stream(b"<<", content2),
         b"<< /Type /Annot /Subtype /Link /Rect [50 50 150 100] /Border [0 0 0] /A << /S /GoTo /D [4 0 R /XYZ 120 240 null] >> >>".to_vec(),
         b"<< /Type /Annot /Subtype /Link /Rect [160 60 200 80] /Border [0 0 0] /Dest [4 0 R /Fit] >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ];
+
+    write_pdf_objects(path, &objects);
+}
+
+fn write_optional_link_coordinates_pdf(path: &Path) {
+    let content1 = b"BT /F1 18 Tf 50 400 Td (First) Tj ET";
+    let content2 = b"BT /F1 18 Tf 100 200 Td (Second) Tj ET";
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 500] /Annots [7 0 R 8 0 R] /Resources << /Font << /F1 9 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [50 40 250 440] /Rotate 90 /Resources << /Font << /F1 9 0 R >> >> /Contents 6 0 R >>".to_vec(),
+        pdf_stream(b"<<", content1),
+        pdf_stream(b"<<", content2),
+        b"<< /Type /Annot /Subtype /Link /Rect [50 50 150 100] /Border [0 0 0] /A << /S /GoTo /D [4 0 R /XYZ null 240 null] >> >>".to_vec(),
+        b"<< /Type /Annot /Subtype /Link /Rect [160 60 200 80] /Border [0 0 0] /A << /S /GoTo /D [4 0 R /XYZ 120 null null] >> >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ];
+
+    write_pdf_objects(path, &objects);
+}
+
+fn write_optional_link_coordinates_270_pdf(path: &Path) {
+    let content1 = b"BT /F1 18 Tf 50 400 Td (First) Tj ET";
+    let content2 = b"BT /F1 18 Tf 100 200 Td (Second) Tj ET";
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 500] /Annots [7 0 R 8 0 R] /Resources << /Font << /F1 9 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [50 40 250 440] /Rotate 270 /Resources << /Font << /F1 9 0 R >> >> /Contents 6 0 R >>".to_vec(),
+        pdf_stream(b"<<", content1),
+        pdf_stream(b"<<", content2),
+        b"<< /Type /Annot /Subtype /Link /Rect [50 50 150 100] /Border [0 0 0] /A << /S /GoTo /D [4 0 R /XYZ null 240 null] >> >>".to_vec(),
+        b"<< /Type /Annot /Subtype /Link /Rect [160 60 200 80] /Border [0 0 0] /A << /S /GoTo /D [4 0 R /XYZ 120 null null] >> >>".to_vec(),
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
     ];
 

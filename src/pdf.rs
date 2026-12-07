@@ -486,16 +486,10 @@ fn transform_links(
                     *y = None;
                     return link;
                 };
-                let original_x = x.unwrap_or(0.0);
-                let original_y = y.unwrap_or(0.0);
                 let (transformed_x, transformed_y) =
-                    destination_transform.point(original_x, original_y);
-                if x.is_some() {
-                    *x = Some(transformed_x);
-                }
-                if y.is_some() {
-                    *y = Some(transformed_y);
-                }
+                    destination_transform.destination_point(*x, *y);
+                *x = transformed_x;
+                *y = transformed_y;
             }
             link
         })
@@ -573,6 +567,24 @@ impl PageTransform {
             180 => (self.base_width - x, self.base_height - y),
             270 => (self.base_height - y, x),
             _ => (x, y),
+        }
+    }
+
+    fn destination_point(&self, x: Option<f32>, y: Option<f32>) -> (Option<f32>, Option<f32>) {
+        let local_x = x.map(|value| value - self.origin_x);
+        let local_y = y.map(|value| value - self.origin_y);
+        match (self.rotation, local_x, local_y) {
+            (90, Some(x), Some(y)) => (Some(y), Some(self.base_width - x)),
+            (90, Some(x), None) => (None, Some(self.base_width - x)),
+            (90, None, Some(y)) => (Some(y), None),
+            (270, Some(x), Some(y)) => (Some(self.base_height - y), Some(x)),
+            (270, Some(x), None) => (None, Some(x)),
+            (270, None, Some(y)) => (Some(self.base_height - y), None),
+            (180, x, y) => (
+                x.map(|value| self.base_width - value),
+                y.map(|value| self.base_height - value),
+            ),
+            (_, x, y) => (x, y),
         }
     }
 
