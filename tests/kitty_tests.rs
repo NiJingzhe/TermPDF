@@ -719,3 +719,79 @@ fn write_wrapped_kitty_sequence_matches_tmux_passthrough_format() {
         "\x1bPtmux;\x1b\x1b7\x1b\x1b[8;31H\x1b\x1b_Ga=p,q=2,i=1,p=1\x1b\x1b\\\x1b\x1b8\x1b\\"
     );
 }
+
+#[test]
+fn layered_renderer_retransmits_after_document_reload_invalidation() {
+    let mut state = LayeredRendererState::default();
+    let key = PageBitmapKey {
+        page_index: 0,
+        bitmap_width: 100,
+        bitmap_height: 100,
+        dark_mode: false,
+    };
+    let old_rgba = vec![255u8; 100 * 100 * 4];
+    let new_rgba = vec![0u8; 100 * 100 * 4];
+    fn page<'a>(key: PageBitmapKey, rgba: &'a [u8]) -> KittyPageCrop<'a> {
+        KittyPageCrop {
+            key,
+            rgba,
+            crop_x: 0,
+            crop_y: 0,
+            crop_width: 100,
+            crop_height: 100,
+            placement_col: 0,
+            placement_row: 0,
+            frame_offset_x: 0,
+            frame_offset_y: 0,
+        }
+    }
+
+    let mut out = Vec::new();
+    state
+        .write_frame(
+            &[page(key, &old_rgba)],
+            &[],
+            KittyTransport::Direct,
+            &mut out,
+        )
+        .unwrap();
+    state.confirm_commands_written();
+    assert!(String::from_utf8(out).unwrap().contains("a=t,q=2,i=1"));
+
+    // Same page geometry and zoom produce the same PageBitmapKey. Without
+    // reload invalidation the new document raster is silently reused as stale.
+    let mut stale = Vec::new();
+    state
+        .write_frame(
+            &[page(key, &new_rgba)],
+            &[],
+            KittyTransport::Direct,
+            &mut stale,
+        )
+        .unwrap();
+    state.confirm_commands_written();
+    assert!(!String::from_utf8(stale).unwrap().contains("a=t"));
+
+    // The reload invalidation path must drop the terminal-side image cache so
+    // the next frame transmits the new document raster for the same key.
+    let mut clear = Vec::new();
+    state.clear_all(KittyTransport::Direct, &mut clear).unwrap();
+    assert!(
+        String::from_utf8(clear)
+            .unwrap()
+            .contains("a=d,d=I,q=2,i=1")
+    );
+
+    let mut refreshed = Vec::new();
+    state
+        .write_frame(
+            &[page(key, &new_rgba)],
+            &[],
+            KittyTransport::Direct,
+            &mut refreshed,
+        )
+        .unwrap();
+    let refreshed = String::from_utf8(refreshed).unwrap();
+    assert!(refreshed.contains("a=t,q=2,i=2,f=24,s=100,v=100,o=z"));
+    assert!(refreshed.contains("a=p,q=2,i=2,p=1"));
+}

@@ -430,6 +430,7 @@ pub fn run(
                     reloaded.document,
                     Some(reloaded.source_sha256),
                 );
+                invalidate_kitty_images = true;
                 needs_tui_redraw = true;
                 continue;
             }
