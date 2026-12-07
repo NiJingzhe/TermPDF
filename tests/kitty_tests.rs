@@ -688,9 +688,17 @@ fn layered_renderer_hides_placement_on_leave_and_reuses_cached_image_on_return()
     buf.clear();
     state.clear_all(KittyTransport::Direct, &mut buf).unwrap();
     assert_eq!(
-        String::from_utf8(buf).unwrap(),
+        String::from_utf8(buf.clone()).unwrap(),
         "\x1b_Ga=d,d=I,q=2,i=1\x1b\\"
     );
+
+    buf.clear();
+    state
+        .write_frame(&[page], &[], KittyTransport::Direct, &mut buf)
+        .unwrap();
+    let after_clear = String::from_utf8(buf).unwrap();
+    assert!(after_clear.contains("a=t,q=2,i=2,f=24,s=100,v=100,o=z"));
+    assert!(after_clear.contains("a=p,q=2,i=2,p=1"));
 }
 
 #[test]

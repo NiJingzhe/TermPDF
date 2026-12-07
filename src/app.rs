@@ -316,6 +316,7 @@ pub fn run(
     let mut outline_open_prev = false;
     let mut cached_window: Option<terminal::WindowSize> = None;
     let mut last_image_key: Option<(u64, Rect, (u16, u16, u16, u16), Option<usize>)> = None;
+    let mut invalidate_kitty_images = false;
     let allow_kitty_crop =
         std::env::var_os("TERMPDF_KITTY_CROP").as_deref() != Some(OsStr::new("0"));
     let mut watch_state = if options.watch_mode {
@@ -361,6 +362,23 @@ pub fn run(
                         }
                     };
                     let use_crop_layer = allow_kitty_crop && cell_pixels_known(&window);
+
+                    if invalidate_kitty_images {
+                        // A pane or terminal resize can invalidate host-side
+                        // kitty image data. Clear both renderer caches once so
+                        // the next frame re-uploads visible pages instead of
+                        // reusing image IDs the terminal no longer knows.
+                        let stdout = io::stdout();
+                        let mut writer = BufWriter::new(stdout.lock());
+                        for command in renderer_state.clear_commands() {
+                            let command = wrap_command_for_transport(&command, transport);
+                            writer.write_all(command.as_bytes())?;
+                        }
+                        layered_renderer.clear_all(transport, &mut writer)?;
+                        writer.flush()?;
+                        last_image_key = None;
+                        invalidate_kitty_images = false;
+                    }
 
                     if outline_open && !outline_open_prev {
                         let stdout = io::stdout();
@@ -423,6 +441,7 @@ pub fn run(
                     let (saw_meaningful, saw_resize) = inspect_event_batch(&batch);
                     if saw_resize {
                         cached_window = None;
+                        invalidate_kitty_images = true;
                     }
                     app.handle_events(batch);
                     let copied = fulfill_pending_image_copy(app, session);
@@ -436,6 +455,7 @@ pub fn run(
                 let (saw_meaningful, saw_resize) = inspect_event_batch(&batch);
                 if saw_resize {
                     cached_window = None;
+                    invalidate_kitty_images = true;
                 }
                 app.handle_events(batch);
                 let copied = fulfill_pending_image_copy(app, session);
