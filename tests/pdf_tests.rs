@@ -292,6 +292,59 @@ fn extracts_two_columns_in_column_reading_order() {
 }
 
 #[test]
+fn rotated_pages_use_displayed_page_dimensions() {
+    let _pdfium_guard = pdfium_test_guard();
+    let Ok(backend) = PdfBackend::new(None) else {
+        eprintln!("skipping rotated page test because PDFium is unavailable");
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let pdf_path = temp.path().join("rotated.pdf");
+    write_rotated_pdf(&pdf_path);
+
+    let session = backend.open_session(&pdf_path).unwrap();
+    let page = &session.document().pages[0];
+
+    assert_rect_close(page.bbox, PdfRect::new(0.0, 0.0, 500.0, 300.0));
+    assert!(
+        page.lines
+            .iter()
+            .any(|line| line.text().contains("Rotated"))
+    );
+    let first = &page.lines[0].glyphs[0];
+    assert_eq!(first.ch, 'R');
+    assert_rect_close(first.bbox, PdfRect::new(94.936, 182.672, 26.784, 17.328));
+    for line in &page.lines {
+        for glyph in &line.glyphs {
+            assert!(glyph.bbox.x >= page.bbox.x);
+            assert!(glyph.bbox.y >= page.bbox.y);
+            assert!(glyph.bbox.x + glyph.bbox.width <= page.bbox.width);
+            assert!(glyph.bbox.y + glyph.bbox.height <= page.bbox.height);
+        }
+    }
+}
+
+#[test]
+fn nonzero_page_origins_are_normalized_to_the_displayed_page_box() {
+    let _pdfium_guard = pdfium_test_guard();
+    let Ok(backend) = PdfBackend::new(None) else {
+        eprintln!("skipping page origin test because PDFium is unavailable");
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let pdf_path = temp.path().join("offset.pdf");
+    write_offset_pdf(&pdf_path);
+
+    let session = backend.open_session(&pdf_path).unwrap();
+    let page = &session.document().pages[0];
+
+    assert_rect_close(page.bbox, PdfRect::new(0.0, 0.0, 200.0, 400.0));
+    let first = &page.lines[0].glyphs[0];
+    assert_eq!(first.ch, 'O');
+    assert_rect_close(first.bbox, PdfRect::new(100.0, 194.936, 18.672, 26.784));
+}
+
+#[test]
 fn extracts_short_spanning_heading_between_column_regions() {
     let _pdfium_guard = pdfium_test_guard();
     let Ok(backend) = PdfBackend::new(None) else {
@@ -336,6 +389,32 @@ fn pdfium_test_guard() -> std::sync::MutexGuard<'static, ()> {
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write_rotated_pdf(path: &Path) {
+    let content = b"BT /F1 24 Tf 100 100 Td (Rotated) Tj ET";
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 500] /Rotate 90 /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        pdf_stream(b"<<", content),
+    ];
+
+    write_pdf_objects(path, &objects);
+}
+
+fn write_offset_pdf(path: &Path) {
+    let content = b"BT /F1 24 Tf 150 240 Td (Offset) Tj ET";
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [50 40 250 440] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        pdf_stream(b"<<", content),
+    ];
+
+    write_pdf_objects(path, &objects);
 }
 
 fn write_two_column_pdf(path: &Path) {
