@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
-use termpdf::document::PdfRect;
+use termpdf::document::{LinkTarget, PdfRect};
 use termpdf::pdf::PdfBackend;
 use termpdf::pdf::{PdfBackendOptions, resolve_pdfium_lib_path_for_tests};
 use termpdf::render::{PageRenderCache, PageRenderInfo, RenderedPage};
@@ -345,6 +345,62 @@ fn nonzero_page_origins_are_normalized_to_the_displayed_page_box() {
 }
 
 #[test]
+fn cross_page_link_destinations_use_the_destination_page_transform() {
+    let _pdfium_guard = pdfium_test_guard();
+    let Ok(backend) = PdfBackend::new(None) else {
+        eprintln!("skipping cross-page link test because PDFium is unavailable");
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let pdf_path = temp.path().join("cross-page-links.pdf");
+    write_cross_page_link_pdf(&pdf_path);
+
+    let session = backend.open_session(&pdf_path).unwrap();
+    let links = &session.document().pages[0].links;
+    assert_eq!(links.len(), 2, "{links:?}");
+
+    let specific = links
+        .iter()
+        .find(|link| {
+            matches!(
+                &link.target,
+                LinkTarget::LocalDestination {
+                    page: 1,
+                    x: Some(_),
+                    y: Some(_),
+                    ..
+                }
+            )
+        })
+        .expect("specific destination link");
+    assert_rect_close(specific.bbox, PdfRect::new(50.0, 50.0, 100.0, 50.0));
+    match &specific.target {
+        LinkTarget::LocalDestination { page, x, y, .. } => {
+            assert_eq!(*page, 1);
+            assert!((x.unwrap() - 200.0).abs() < 0.01, "{specific:?}");
+            assert!((y.unwrap() - 130.0).abs() < 0.01, "{specific:?}");
+        }
+        other => panic!("unexpected target: {other:?}"),
+    }
+
+    let fit = links
+        .iter()
+        .find(|link| {
+            matches!(
+                &link.target,
+                LinkTarget::LocalDestination {
+                    page: 1,
+                    x: None,
+                    y: None,
+                    ..
+                }
+            )
+        })
+        .expect("fit destination link");
+    assert_rect_close(fit.bbox, PdfRect::new(160.0, 60.0, 40.0, 20.0));
+}
+
+#[test]
 fn extracts_short_spanning_heading_between_column_regions() {
     let _pdfium_guard = pdfium_test_guard();
     let Ok(backend) = PdfBackend::new(None) else {
@@ -412,6 +468,24 @@ fn write_offset_pdf(path: &Path) {
         b"<< /Type /Page /Parent 2 0 R /MediaBox [50 40 250 440] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
         pdf_stream(b"<<", content),
+    ];
+
+    write_pdf_objects(path, &objects);
+}
+
+fn write_cross_page_link_pdf(path: &Path) {
+    let content1 = b"BT /F1 18 Tf 50 400 Td (First) Tj ET";
+    let content2 = b"BT /F1 18 Tf 100 200 Td (Second) Tj ET";
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 500] /Annots [7 0 R 8 0 R] /Resources << /Font << /F1 9 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [50 40 250 440] /Rotate 90 /Resources << /Font << /F1 9 0 R >> >> /Contents 6 0 R >>".to_vec(),
+        pdf_stream(b"<<", content1),
+        pdf_stream(b"<<", content2),
+        b"<< /Type /Annot /Subtype /Link /Rect [50 50 150 100] /Border [0 0 0] /A << /S /GoTo /D [4 0 R /XYZ 120 240 null] >> >>".to_vec(),
+        b"<< /Type /Annot /Subtype /Link /Rect [160 60 200 80] /Border [0 0 0] /Dest [4 0 R /Fit] >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
     ];
 
     write_pdf_objects(path, &objects);

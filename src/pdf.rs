@@ -435,11 +435,16 @@ pub(crate) fn source_sha256_for_bytes(bytes: &[u8]) -> String {
 }
 
 fn extract_document(pdf_document: &PdfDocument<'_>) -> Result<Document> {
-    let mut pages = Vec::with_capacity(pdf_document.pages().len() as usize);
+    let pdf_pages = pdf_document.pages().iter().collect::<Vec<_>>();
+    let transforms = pdf_pages
+        .iter()
+        .map(|page| PageTransform::for_page(page))
+        .collect::<Vec<_>>();
+    let mut pages = Vec::with_capacity(pdf_pages.len());
 
-    for (page_index, page) in pdf_document.pages().iter().enumerate() {
-        let transform = PageTransform::for_page(&page);
-        let mut lines = extract_page_lines(page_index, &page)?;
+    for (page_index, page) in pdf_pages.iter().enumerate() {
+        let transform = transforms[page_index];
+        let mut lines = extract_page_lines(page_index, page)?;
         for line in &mut lines {
             line.bbox = transform.rect(line.bbox);
             for glyph in &mut line.glyphs {
@@ -449,26 +454,8 @@ fn extract_document(pdf_document: &PdfDocument<'_>) -> Result<Document> {
         pages.push(Page {
             lines,
             bbox: PdfRect::new(0.0, 0.0, page.width().value, page.height().value),
-            links: extract_links(&page)
-                .into_iter()
-                .map(|mut link| {
-                    link.bbox = transform.rect(link.bbox);
-                    if let LinkTarget::LocalDestination { x, y, .. } = &mut link.target {
-                        let original_x = x.unwrap_or(0.0);
-                        let original_y = y.unwrap_or(0.0);
-                        let (transformed_x, transformed_y) =
-                            transform.point(original_x, original_y);
-                        if x.is_some() {
-                            *x = Some(transformed_x);
-                        }
-                        if y.is_some() {
-                            *y = Some(transformed_y);
-                        }
-                    }
-                    link
-                })
-                .collect(),
-            images: extract_images(page_index, &page)
+            links: transform_links(extract_links(page), transform, &transforms),
+            images: extract_images(page_index, page)
                 .into_iter()
                 .map(|mut image| {
                     image.bbox = transform.rect(image.bbox);
@@ -482,6 +469,37 @@ fn extract_document(pdf_document: &PdfDocument<'_>) -> Result<Document> {
         pages,
         outline: extract_outline(pdf_document),
     })
+}
+
+fn transform_links(
+    links: Vec<PageLink>,
+    source_transform: PageTransform,
+    page_transforms: &[PageTransform],
+) -> Vec<PageLink> {
+    links
+        .into_iter()
+        .map(|mut link| {
+            link.bbox = source_transform.rect(link.bbox);
+            if let LinkTarget::LocalDestination { page, x, y, .. } = &mut link.target {
+                let Some(destination_transform) = page_transforms.get(*page) else {
+                    *x = None;
+                    *y = None;
+                    return link;
+                };
+                let original_x = x.unwrap_or(0.0);
+                let original_y = y.unwrap_or(0.0);
+                let (transformed_x, transformed_y) =
+                    destination_transform.point(original_x, original_y);
+                if x.is_some() {
+                    *x = Some(transformed_x);
+                }
+                if y.is_some() {
+                    *y = Some(transformed_y);
+                }
+            }
+            link
+        })
+        .collect()
 }
 
 /// Maps PDFium's unrotated page coordinates onto the displayed, rotated page.
