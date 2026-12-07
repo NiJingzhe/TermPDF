@@ -795,3 +795,79 @@ fn layered_renderer_retransmits_after_document_reload_invalidation() {
     assert!(refreshed.contains("a=t,q=2,i=2,f=24,s=100,v=100,o=z"));
     assert!(refreshed.contains("a=p,q=2,i=2,p=1"));
 }
+
+#[test]
+fn layered_renderer_replaces_images_before_retiring_old_reload_images() {
+    let mut state = LayeredRendererState::default();
+    let key = PageBitmapKey {
+        page_index: 0,
+        bitmap_width: 100,
+        bitmap_height: 100,
+        dark_mode: false,
+    };
+    fn page<'a>(key: PageBitmapKey, rgba: &'a [u8]) -> KittyPageCrop<'a> {
+        KittyPageCrop {
+            key,
+            rgba,
+            crop_x: 0,
+            crop_y: 0,
+            crop_width: 100,
+            crop_height: 100,
+            placement_col: 0,
+            placement_row: 0,
+            frame_offset_x: 0,
+            frame_offset_y: 0,
+        }
+    }
+
+    let old_rgba = vec![255u8; 100 * 100 * 4];
+    let new_rgba = vec![0u8; 100 * 100 * 4];
+    let newer_rgba = vec![10u8; 100 * 100 * 4];
+
+    let mut buf = Vec::new();
+    state
+        .write_frame(
+            &[page(key, &old_rgba)],
+            &[],
+            KittyTransport::Direct,
+            &mut buf,
+        )
+        .unwrap();
+    state.confirm_commands_written();
+
+    state.invalidate_document();
+    buf.clear();
+    state
+        .write_frame(
+            &[page(key, &new_rgba)],
+            &[],
+            KittyTransport::Direct,
+            &mut buf,
+        )
+        .unwrap();
+    state.confirm_commands_written();
+    let first = String::from_utf8(buf.clone()).unwrap();
+    let transmit = first.find("a=t,q=2,i=2").expect("new image transmitted");
+    let place = first.find("a=p,q=2,i=2,p=1").expect("new image placed");
+    let delete_old = first.find("a=d,d=I,q=2,i=1").expect("old image retired");
+    assert!(transmit < place && place < delete_old);
+
+    state.invalidate_document();
+    buf.clear();
+    state
+        .write_frame(
+            &[page(key, &newer_rgba)],
+            &[],
+            KittyTransport::Direct,
+            &mut buf,
+        )
+        .unwrap();
+    state.confirm_commands_written();
+    let second = String::from_utf8(buf).unwrap();
+    let transmit = second.find("a=t,q=2,i=3").expect("newer image transmitted");
+    let place = second.find("a=p,q=2,i=3,p=1").expect("newer image placed");
+    let delete_old = second
+        .find("a=d,d=I,q=2,i=2")
+        .expect("previous image retired");
+    assert!(transmit < place && place < delete_old);
+}
