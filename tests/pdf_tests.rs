@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
-use termpdf::document::PdfRect;
+use termpdf::document::{LinkTarget, PdfRect};
 use termpdf::pdf::PdfBackend;
 use termpdf::pdf::{PdfBackendOptions, resolve_pdfium_lib_path_for_tests};
 use termpdf::render::{PageRenderCache, PageRenderInfo, RenderedPage};
@@ -292,6 +292,231 @@ fn extracts_two_columns_in_column_reading_order() {
 }
 
 #[test]
+fn rotated_pages_use_displayed_page_dimensions() {
+    let _pdfium_guard = pdfium_test_guard();
+    let Ok(backend) = PdfBackend::new(None) else {
+        eprintln!("skipping rotated page test because PDFium is unavailable");
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let pdf_path = temp.path().join("rotated.pdf");
+    write_rotated_pdf(&pdf_path);
+
+    let session = backend.open_session(&pdf_path).unwrap();
+    let page = &session.document().pages[0];
+
+    assert_rect_close(page.bbox, PdfRect::new(0.0, 0.0, 500.0, 300.0));
+    assert!(
+        page.lines
+            .iter()
+            .any(|line| line.text().contains("Rotated"))
+    );
+    let first = &page.lines[0].glyphs[0];
+    assert_eq!(first.ch, 'R');
+    assert_rect_close(first.bbox, PdfRect::new(94.936, 182.672, 26.784, 17.328));
+    for line in &page.lines {
+        for glyph in &line.glyphs {
+            assert!(glyph.bbox.x >= page.bbox.x);
+            assert!(glyph.bbox.y >= page.bbox.y);
+            assert!(glyph.bbox.x + glyph.bbox.width <= page.bbox.width);
+            assert!(glyph.bbox.y + glyph.bbox.height <= page.bbox.height);
+        }
+    }
+}
+
+#[test]
+fn nonzero_page_origins_are_normalized_to_the_displayed_page_box() {
+    let _pdfium_guard = pdfium_test_guard();
+    let Ok(backend) = PdfBackend::new(None) else {
+        eprintln!("skipping page origin test because PDFium is unavailable");
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let pdf_path = temp.path().join("offset.pdf");
+    write_offset_pdf(&pdf_path);
+
+    let session = backend.open_session(&pdf_path).unwrap();
+    let page = &session.document().pages[0];
+
+    assert_rect_close(page.bbox, PdfRect::new(0.0, 0.0, 200.0, 400.0));
+    let first = &page.lines[0].glyphs[0];
+    assert_eq!(first.ch, 'O');
+    assert_rect_close(first.bbox, PdfRect::new(100.0, 194.936, 18.672, 26.784));
+}
+
+#[test]
+fn cross_page_link_destinations_use_the_destination_page_transform() {
+    let _pdfium_guard = pdfium_test_guard();
+    let Ok(backend) = PdfBackend::new(None) else {
+        eprintln!("skipping cross-page link test because PDFium is unavailable");
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let pdf_path = temp.path().join("cross-page-links.pdf");
+    write_cross_page_link_pdf(&pdf_path);
+
+    let session = backend.open_session(&pdf_path).unwrap();
+    let links = &session.document().pages[0].links;
+    assert_eq!(links.len(), 2, "{links:?}");
+
+    let specific = links
+        .iter()
+        .find(|link| {
+            matches!(
+                &link.target,
+                LinkTarget::LocalDestination {
+                    page: 1,
+                    x: Some(_),
+                    y: Some(_),
+                    ..
+                }
+            )
+        })
+        .expect("specific destination link");
+    assert_rect_close(specific.bbox, PdfRect::new(50.0, 50.0, 100.0, 50.0));
+    match &specific.target {
+        LinkTarget::LocalDestination { page, x, y, .. } => {
+            assert_eq!(*page, 1);
+            assert!((x.unwrap() - 200.0).abs() < 0.01, "{specific:?}");
+            assert!((y.unwrap() - 130.0).abs() < 0.01, "{specific:?}");
+        }
+        other => panic!("unexpected target: {other:?}"),
+    }
+
+    let fit = links
+        .iter()
+        .find(|link| {
+            matches!(
+                &link.target,
+                LinkTarget::LocalDestination {
+                    page: 1,
+                    x: None,
+                    y: None,
+                    ..
+                }
+            )
+        })
+        .expect("fit destination link");
+    assert_rect_close(fit.bbox, PdfRect::new(160.0, 60.0, 40.0, 20.0));
+}
+
+#[test]
+fn rotated_link_destinations_handle_optional_coordinates() {
+    let _pdfium_guard = pdfium_test_guard();
+    let Ok(backend) = PdfBackend::new(None) else {
+        eprintln!("skipping optional link coordinate test because PDFium is unavailable");
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let pdf_path = temp.path().join("optional-link-coordinates.pdf");
+    write_optional_link_coordinates_pdf(&pdf_path);
+
+    let session = backend.open_session(&pdf_path).unwrap();
+    let links = &session.document().pages[0].links;
+    assert_eq!(links.len(), 2, "{links:?}");
+
+    let y_only = links
+        .iter()
+        .find(|link| {
+            matches!(
+                &link.target,
+                LinkTarget::LocalDestination {
+                    page: 1,
+                    x: Some(_),
+                    y: None,
+                    ..
+                }
+            )
+        })
+        .expect("destination with only a source-page X coordinate");
+    match &y_only.target {
+        LinkTarget::LocalDestination { x, .. } => {
+            assert!((x.unwrap() - 200.0).abs() < 0.01, "{y_only:?}");
+        }
+        other => panic!("unexpected target: {other:?}"),
+    }
+
+    let x_only = links
+        .iter()
+        .find(|link| {
+            matches!(
+                &link.target,
+                LinkTarget::LocalDestination {
+                    page: 1,
+                    x: None,
+                    y: Some(_),
+                    ..
+                }
+            )
+        })
+        .expect("destination with only a source-page Y coordinate");
+    match &x_only.target {
+        LinkTarget::LocalDestination { y, .. } => {
+            assert!((y.unwrap() - 130.0).abs() < 0.01, "{x_only:?}");
+        }
+        other => panic!("unexpected target: {other:?}"),
+    }
+}
+
+#[test]
+fn rotated_270_link_destinations_handle_optional_coordinates() {
+    let _pdfium_guard = pdfium_test_guard();
+    let Ok(backend) = PdfBackend::new(None) else {
+        eprintln!("skipping 270-degree link coordinate test because PDFium is unavailable");
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let pdf_path = temp.path().join("optional-link-coordinates-270.pdf");
+    write_optional_link_coordinates_270_pdf(&pdf_path);
+
+    let session = backend.open_session(&pdf_path).unwrap();
+    let links = &session.document().pages[0].links;
+    assert_eq!(links.len(), 2, "{links:?}");
+
+    let y_only = links
+        .iter()
+        .find(|link| {
+            matches!(
+                &link.target,
+                LinkTarget::LocalDestination {
+                    page: 1,
+                    x: Some(_),
+                    y: None,
+                    ..
+                }
+            )
+        })
+        .expect("destination with only a source-page Y coordinate");
+    match &y_only.target {
+        LinkTarget::LocalDestination { x, .. } => {
+            assert!((x.unwrap() - 200.0).abs() < 0.01, "{y_only:?}");
+        }
+        other => panic!("unexpected target: {other:?}"),
+    }
+
+    let x_only = links
+        .iter()
+        .find(|link| {
+            matches!(
+                &link.target,
+                LinkTarget::LocalDestination {
+                    page: 1,
+                    x: None,
+                    y: Some(_),
+                    ..
+                }
+            )
+        })
+        .expect("destination with only a source-page X coordinate");
+    match &x_only.target {
+        LinkTarget::LocalDestination { y, .. } => {
+            assert!((y.unwrap() - 70.0).abs() < 0.01, "{x_only:?}");
+        }
+        other => panic!("unexpected target: {other:?}"),
+    }
+}
+
+#[test]
 fn extracts_short_spanning_heading_between_column_regions() {
     let _pdfium_guard = pdfium_test_guard();
     let Ok(backend) = PdfBackend::new(None) else {
@@ -336,6 +561,86 @@ fn pdfium_test_guard() -> std::sync::MutexGuard<'static, ()> {
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write_rotated_pdf(path: &Path) {
+    let content = b"BT /F1 24 Tf 100 100 Td (Rotated) Tj ET";
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 500] /Rotate 90 /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        pdf_stream(b"<<", content),
+    ];
+
+    write_pdf_objects(path, &objects);
+}
+
+fn write_offset_pdf(path: &Path) {
+    let content = b"BT /F1 24 Tf 150 240 Td (Offset) Tj ET";
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [50 40 250 440] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        pdf_stream(b"<<", content),
+    ];
+
+    write_pdf_objects(path, &objects);
+}
+
+fn write_cross_page_link_pdf(path: &Path) {
+    let content1 = b"BT /F1 18 Tf 50 400 Td (First) Tj ET";
+    let content2 = b"BT /F1 18 Tf 100 200 Td (Second) Tj ET";
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 500] /Annots [7 0 R 8 0 R] /Resources << /Font << /F1 9 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [50 40 250 440] /Rotate 90 /Resources << /Font << /F1 9 0 R >> >> /Contents 6 0 R >>".to_vec(),
+        pdf_stream(b"<<", content1),
+        pdf_stream(b"<<", content2),
+        b"<< /Type /Annot /Subtype /Link /Rect [50 50 150 100] /Border [0 0 0] /A << /S /GoTo /D [4 0 R /XYZ 120 240 null] >> >>".to_vec(),
+        b"<< /Type /Annot /Subtype /Link /Rect [160 60 200 80] /Border [0 0 0] /Dest [4 0 R /Fit] >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ];
+
+    write_pdf_objects(path, &objects);
+}
+
+fn write_optional_link_coordinates_pdf(path: &Path) {
+    let content1 = b"BT /F1 18 Tf 50 400 Td (First) Tj ET";
+    let content2 = b"BT /F1 18 Tf 100 200 Td (Second) Tj ET";
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 500] /Annots [7 0 R 8 0 R] /Resources << /Font << /F1 9 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [50 40 250 440] /Rotate 90 /Resources << /Font << /F1 9 0 R >> >> /Contents 6 0 R >>".to_vec(),
+        pdf_stream(b"<<", content1),
+        pdf_stream(b"<<", content2),
+        b"<< /Type /Annot /Subtype /Link /Rect [50 50 150 100] /Border [0 0 0] /A << /S /GoTo /D [4 0 R /XYZ null 240 null] >> >>".to_vec(),
+        b"<< /Type /Annot /Subtype /Link /Rect [160 60 200 80] /Border [0 0 0] /A << /S /GoTo /D [4 0 R /XYZ 120 null null] >> >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ];
+
+    write_pdf_objects(path, &objects);
+}
+
+fn write_optional_link_coordinates_270_pdf(path: &Path) {
+    let content1 = b"BT /F1 18 Tf 50 400 Td (First) Tj ET";
+    let content2 = b"BT /F1 18 Tf 100 200 Td (Second) Tj ET";
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 500] /Annots [7 0 R 8 0 R] /Resources << /Font << /F1 9 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [50 40 250 440] /Rotate 270 /Resources << /Font << /F1 9 0 R >> >> /Contents 6 0 R >>".to_vec(),
+        pdf_stream(b"<<", content1),
+        pdf_stream(b"<<", content2),
+        b"<< /Type /Annot /Subtype /Link /Rect [50 50 150 100] /Border [0 0 0] /A << /S /GoTo /D [4 0 R /XYZ null 240 null] >> >>".to_vec(),
+        b"<< /Type /Annot /Subtype /Link /Rect [160 60 200 80] /Border [0 0 0] /A << /S /GoTo /D [4 0 R /XYZ 120 null null] >> >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ];
+
+    write_pdf_objects(path, &objects);
 }
 
 fn write_two_column_pdf(path: &Path) {

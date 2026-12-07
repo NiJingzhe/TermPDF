@@ -435,15 +435,33 @@ pub(crate) fn source_sha256_for_bytes(bytes: &[u8]) -> String {
 }
 
 fn extract_document(pdf_document: &PdfDocument<'_>) -> Result<Document> {
-    let mut pages = Vec::with_capacity(pdf_document.pages().len() as usize);
+    let pdf_pages = pdf_document.pages().iter().collect::<Vec<_>>();
+    let transforms = pdf_pages
+        .iter()
+        .map(|page| PageTransform::for_page(page))
+        .collect::<Vec<_>>();
+    let mut pages = Vec::with_capacity(pdf_pages.len());
 
-    for (page_index, page) in pdf_document.pages().iter().enumerate() {
-        let page_bbox = PdfRect::new(0.0, 0.0, page.width().value, page.height().value);
+    for (page_index, page) in pdf_pages.iter().enumerate() {
+        let transform = transforms[page_index];
+        let mut lines = extract_page_lines(page_index, page)?;
+        for line in &mut lines {
+            line.bbox = transform.rect(line.bbox);
+            for glyph in &mut line.glyphs {
+                glyph.bbox = transform.rect(glyph.bbox);
+            }
+        }
         pages.push(Page {
-            lines: extract_page_lines(page_index, &page)?,
-            bbox: page_bbox,
-            links: extract_links(&page),
-            images: extract_images(page_index, &page),
+            lines,
+            bbox: PdfRect::new(0.0, 0.0, page.width().value, page.height().value),
+            links: transform_links(extract_links(page), transform, &transforms),
+            images: extract_images(page_index, page)
+                .into_iter()
+                .map(|mut image| {
+                    image.bbox = transform.rect(image.bbox);
+                    image
+                })
+                .collect(),
         });
     }
 
@@ -451,6 +469,144 @@ fn extract_document(pdf_document: &PdfDocument<'_>) -> Result<Document> {
         pages,
         outline: extract_outline(pdf_document),
     })
+}
+
+fn transform_links(
+    links: Vec<PageLink>,
+    source_transform: PageTransform,
+    page_transforms: &[PageTransform],
+) -> Vec<PageLink> {
+    links
+        .into_iter()
+        .map(|mut link| {
+            link.bbox = source_transform.rect(link.bbox);
+            if let LinkTarget::LocalDestination { page, x, y, .. } = &mut link.target {
+                let Some(destination_transform) = page_transforms.get(*page) else {
+                    *x = None;
+                    *y = None;
+                    return link;
+                };
+                let (transformed_x, transformed_y) =
+                    destination_transform.destination_point(*x, *y);
+                *x = transformed_x;
+                *y = transformed_y;
+            }
+            link
+        })
+        .collect()
+}
+
+/// Maps PDFium's unrotated page coordinates onto the displayed, rotated page.
+///
+/// PDFium reports page dimensions after applying `/Rotate`, but text, link, and
+/// image coordinates remain in the unrotated page box. Normalize those
+/// coordinates to a `(0, 0)` origin and rotate them so they match the rendered
+/// bitmap.
+#[derive(Clone, Copy, Debug)]
+struct PageTransform {
+    rotation: u16,
+    origin_x: f32,
+    origin_y: f32,
+    base_width: f32,
+    base_height: f32,
+}
+
+impl PageTransform {
+    fn for_page(page: &PdfPage<'_>) -> Self {
+        let rotation = page
+            .rotation()
+            .map(|rotation| rotation.as_degrees() as u16)
+            .unwrap_or(0);
+        let source_box = page
+            .boundaries()
+            .crop()
+            .or_else(|_| page.boundaries().media())
+            .ok()
+            .map(|boundary| boundary.bounds);
+        let displayed_width = page.width().value;
+        let displayed_height = page.height().value;
+        let (origin_x, origin_y, base_width, base_height) = source_box
+            .map(|bounds| {
+                (
+                    bounds.left().value,
+                    bounds.bottom().value,
+                    bounds.width().value,
+                    bounds.height().value,
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    0.0,
+                    0.0,
+                    if matches!(rotation, 90 | 270) {
+                        displayed_height
+                    } else {
+                        displayed_width
+                    },
+                    if matches!(rotation, 90 | 270) {
+                        displayed_width
+                    } else {
+                        displayed_height
+                    },
+                )
+            });
+        Self {
+            rotation,
+            origin_x,
+            origin_y,
+            base_width,
+            base_height,
+        }
+    }
+
+    fn point(&self, x: f32, y: f32) -> (f32, f32) {
+        let x = x - self.origin_x;
+        let y = y - self.origin_y;
+        match self.rotation {
+            90 => (y, self.base_width - x),
+            180 => (self.base_width - x, self.base_height - y),
+            270 => (self.base_height - y, x),
+            _ => (x, y),
+        }
+    }
+
+    fn destination_point(&self, x: Option<f32>, y: Option<f32>) -> (Option<f32>, Option<f32>) {
+        let local_x = x.map(|value| value - self.origin_x);
+        let local_y = y.map(|value| value - self.origin_y);
+        match (self.rotation, local_x, local_y) {
+            (90, Some(x), Some(y)) => (Some(y), Some(self.base_width - x)),
+            (90, Some(x), None) => (None, Some(self.base_width - x)),
+            (90, None, Some(y)) => (Some(y), None),
+            (270, Some(x), Some(y)) => (Some(self.base_height - y), Some(x)),
+            (270, Some(x), None) => (None, Some(x)),
+            (270, None, Some(y)) => (Some(self.base_height - y), None),
+            (180, x, y) => (
+                x.map(|value| self.base_width - value),
+                y.map(|value| self.base_height - value),
+            ),
+            (_, x, y) => (x, y),
+        }
+    }
+
+    fn rect(&self, rect: PdfRect) -> PdfRect {
+        let points = [
+            self.point(rect.x, rect.y),
+            self.point(rect.x + rect.width, rect.y),
+            self.point(rect.x, rect.y + rect.height),
+            self.point(rect.x + rect.width, rect.y + rect.height),
+        ];
+        let min_x = points.iter().map(|(x, _)| *x).fold(f32::INFINITY, f32::min);
+        let min_y = points.iter().map(|(_, y)| *y).fold(f32::INFINITY, f32::min);
+        let max_x = points
+            .iter()
+            .map(|(x, _)| *x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let max_y = points
+            .iter()
+            .map(|(_, y)| *y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        PdfRect::new(min_x, min_y, max_x - min_x, max_y - min_y)
+    }
 }
 
 fn extract_outline(pdf_document: &PdfDocument<'_>) -> Vec<OutlineNode> {
