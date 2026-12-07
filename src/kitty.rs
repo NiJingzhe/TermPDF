@@ -160,14 +160,19 @@ fn read_probe_reply(timeout: Duration) -> Option<String> {
             Ok(0) | Err(_) => break,
             Ok(read) => reply.push_str(&String::from_utf8_lossy(&buffer[..read])),
         }
-        // Kitty responses end with ST (ESC \), cell size responses end with 't'.
-        // Check for both to avoid blocking when other queries are in flight.
-        if reply.contains(ESCAPE_SUFFIX) || reply.contains('t') {
+        // Kitty responses end with ST (ESC \), while cell-size responses are
+        // a complete CSI sequence ending in 't'. A bare 't' inside an error
+        // message must not terminate the read and leave the rest as input.
+        if probe_reply_is_complete(&reply) {
             break;
         }
     }
 
     (!reply.is_empty()).then_some(reply)
+}
+
+fn probe_reply_is_complete(reply: &str) -> bool {
+    reply.contains(ESCAPE_SUFFIX) || (reply.contains("\x1b[") && reply.ends_with('t'))
 }
 
 fn probe_input_is_ready(timeout: Duration) -> bool {
@@ -1074,5 +1079,17 @@ pub fn write_wrapped_kitty_sequence(
                 writer.write_all(b"\x1b\x1b\\\x1b\\")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_graphics_error_text_does_not_end_the_probe() {
+        assert!(!probe_reply_is_complete("insufficient image data"));
+        assert!(probe_reply_is_complete("\x1b[6;20;10t"));
+        assert!(probe_reply_is_complete("\x1b_Gi=1;OK\x1b\\"));
     }
 }
