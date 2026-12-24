@@ -8,6 +8,13 @@ It focuses on reader-oriented navigation for kitty-compatible terminals, with im
 
 ## CHANGELOG
 
+### 0.5.2
+
+- Fixed Kitty graphics probe reply handling so terminal error text cannot leak into TUI keyboard input, and explicit rendering overrides skip the probe.
+- Invalidated layered Kitty image caches after terminal resize and document reload, preserving the old frame during reload replacement to avoid flicker.
+- Normalized text, link, image, and destination coordinates for rotated pages and nonzero page-box origins, including cross-page destinations with optional coordinates.
+- Made Follow-mode link hints prefix-free so multi-character hints remain reachable when more than 26 links are visible.
+
 ### 0.5.1
 
 - Added a startup runtime Kitty graphics probe (`a=q`) before entering the alternate screen, falling back to the terminal whitelist when unavailable.
@@ -137,8 +144,8 @@ termpdf completions fish > ~/.config/fish/completions/termpdf.fish
 Download the archive for your platform from the GitHub Releases page, then extract it:
 
 ```bash
-tar -xzf termpdf-0.5.1-x86_64-unknown-linux-gnu.tar.gz
-cd termpdf-0.5.1-x86_64-unknown-linux-gnu
+tar -xzf termpdf-0.5.2-x86_64-unknown-linux-gnu.tar.gz
+cd termpdf-0.5.2-x86_64-unknown-linux-gnu
 ./termpdf path/to/file.pdf
 ```
 
