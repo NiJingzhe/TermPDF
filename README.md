@@ -11,14 +11,15 @@ It focuses on reader-oriented navigation for kitty-compatible terminals, with im
 ### Unreleased
 
 - Added an optional Unix control socket for generic external navigation and cursor/click events.
-- Added an independent `highlight` command and shared per-request indicator color, opacity, duration, and fixed or cell-height-adaptive sizing.
-- Normalized rotated pages and nonzero page-box origins so extracted text, links, images, overlays, and control coordinates match the rendered page.
-- Added a screen-relative soft destination circle and 40% anchor / 6% dead-zone defaults for external navigation, with optional per-request anchor, dead-zone, feedback-duration, indicator-size, indicator-opacity, and cursor-snapping settings.
-- Declined external navigation while an incompatible TermPDF interaction is active instead of clearing search, command, follow, visual, or presentation state.
-- Fixed cross-page local-link destinations to use the destination page's rotation and page box, including optional X/Y coordinates on 90/270-degree pages.
-- Kept exact external coordinates for figures and whitespace unless a text glyph is within the optional snap radius, and bounded malformed control lines per event-loop pass.
-- Skipped the Kitty graphics probe in explicit text-only or force-Kitty mode and tightened probe reply detection so terminal responses cannot become stray keyboard input.
-- Invalidate cached Kitty images once on resize so Zellij pane/terminal resizes re-upload visible pages instead of referencing image data the terminal has dropped.
+- Added `goto` and `highlight` commands with generation validation and bounded client handling.
+- Added structured control events, visual destination feedback, and protocol documentation.
+
+### 0.5.2
+
+- Fixed Kitty graphics probe reply handling so terminal error text cannot leak into TUI keyboard input, and explicit rendering overrides skip the probe.
+- Invalidated layered Kitty image caches after terminal resize and document reload, preserving the old frame during reload replacement to avoid flicker.
+- Normalized text, link, image, and destination coordinates for rotated pages and nonzero page-box origins, including cross-page destinations with optional coordinates.
+- Made Follow-mode link hints prefix-free so multi-character hints remain reachable when more than 26 links are visible.
 
 ### 0.5.1
 
@@ -149,8 +150,8 @@ termpdf completions fish > ~/.config/fish/completions/termpdf.fish
 Download the archive for your platform from the GitHub Releases page, then extract it:
 
 ```bash
-tar -xzf termpdf-0.5.1-x86_64-unknown-linux-gnu.tar.gz
-cd termpdf-0.5.1-x86_64-unknown-linux-gnu
+tar -xzf termpdf-0.5.2-x86_64-unknown-linux-gnu.tar.gz
+cd termpdf-0.5.2-x86_64-unknown-linux-gnu
 ./termpdf path/to/file.pdf
 ```
 
