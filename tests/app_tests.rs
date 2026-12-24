@@ -683,6 +683,51 @@ fn follow_mode_exposes_visible_hints_list() {
 }
 
 #[test]
+fn follow_mode_uses_prefix_free_hint_labels() {
+    let lines = (0..27).map(|_| "link").collect::<Vec<_>>();
+    let links = (0..27)
+        .map(|index| PageLink {
+            bbox: PdfRect::new(0.0, index as f32 * 10.0, 36.0, 10.0),
+            target: LinkTarget::LocalDestination {
+                page: 0,
+                x: None,
+                y: None,
+                zoom: None,
+            },
+        })
+        .collect::<Vec<_>>();
+    let mut page = Page::from_text(0, &lines);
+    page.links = links;
+    page.bbox.height = 300.0;
+    let mut app = App::new(Document {
+        pages: vec![page],
+        outline: Vec::new(),
+    });
+
+    app.handle_key(KeyEvent::from(KeyCode::Char('f')));
+    let labels = app
+        .visible_follow_hints()
+        .into_iter()
+        .map(|hint| hint.label)
+        .collect::<Vec<_>>();
+
+    assert_eq!(labels.len(), 27);
+    assert_eq!(labels.first().map(String::as_str), Some("aa"));
+    assert_eq!(labels.last().map(String::as_str), Some("ba"));
+    assert!(labels.iter().all(|label| {
+        labels
+            .iter()
+            .filter(|other| *other != label)
+            .all(|other| !other.starts_with(label))
+    }));
+
+    app.handle_key(KeyEvent::from(KeyCode::Char('a')));
+    assert_eq!(app.mode(), Mode::Follow);
+    app.handle_key(KeyEvent::from(KeyCode::Char('a')));
+    assert_eq!(app.mode(), Mode::Normal);
+}
+
+#[test]
 fn follow_mode_space_rotates_visible_hint_order() {
     let document = common::sample_document();
     let mut app = App::new(document);

@@ -270,7 +270,6 @@ fn mode_prefix(mode: Mode) -> Span<'static> {
         Mode::Command => status_chip("COMMAND", "", Color::Magenta, Color::White),
         Mode::Outline => status_chip("OUTLINE", "", Color::Green, Color::Black),
         Mode::Search => status_chip("SEARCH", "", Color::Yellow, Color::Black),
-        Mode::Search => status_chip("SEARCH", "", Color::Yellow, Color::Black),
         Mode::Follow => status_chip("FOLLOW", "", Color::Cyan, Color::Black),
         Mode::SetMark => status_chip("MARK", "", Color::Magenta, Color::Black),
         Mode::JumpMark => status_chip("JUMP", "", Color::Magenta, Color::Black),
