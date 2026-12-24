@@ -596,6 +596,7 @@ pub struct LayeredRendererState {
     active_overlays: HashMap<usize, (u32, OverlayPlacementKey)>,
     allocated_image_ids: HashSet<u32>,
     pending_delete_image_ids: HashSet<u32>,
+    deferred_delete_image_ids: HashSet<u32>,
     rgb_scratch: Vec<u8>,
     zlib_scratch: Vec<u8>,
     b64_scratch: String,
@@ -612,6 +613,7 @@ impl Default for LayeredRendererState {
             active_overlays: HashMap::new(),
             allocated_image_ids: HashSet::new(),
             pending_delete_image_ids: HashSet::new(),
+            deferred_delete_image_ids: HashSet::new(),
             rgb_scratch: Vec::new(),
             zlib_scratch: Vec::new(),
             b64_scratch: String::new(),
@@ -800,6 +802,12 @@ impl LayeredRendererState {
             }
         }
 
+        let deferred = self.deferred_delete_image_ids.drain().collect::<Vec<_>>();
+        for image_id in deferred {
+            self.write_delete_image(image_id, transport, writer)?;
+            self.allocated_image_ids.remove(&image_id);
+        }
+
         Ok(())
     }
 
@@ -831,6 +839,20 @@ impl LayeredRendererState {
         }
     }
 
+    /// Forget terminal-side page and overlay images for the current document
+    /// while keeping them visible until the next frame has uploaded and placed
+    /// their replacements.
+    pub fn invalidate_document(&mut self) {
+        for image_id in self.transmitted_pages.drain().map(|(_, image_id)| image_id) {
+            self.deferred_delete_image_ids.insert(image_id);
+        }
+        for (overlay_id, _) in self.active_overlays.drain().map(|(_, entry)| entry) {
+            self.deferred_delete_image_ids.insert(overlay_id);
+        }
+        self.transmitted_order.clear();
+        self.active_page_placements.clear();
+    }
+
     pub fn clear_all(
         &mut self,
         transport: KittyTransport,
@@ -845,6 +867,7 @@ impl LayeredRendererState {
         self.active_page_placements.clear();
         self.active_overlays.clear();
         self.pending_delete_image_ids.clear();
+        self.deferred_delete_image_ids.clear();
         Ok(())
     }
 
