@@ -64,6 +64,20 @@ const MOUSE_ZOOM_STEP_PERCENT: i16 = 10;
 const COALESCED_ZOOM_LIMIT_PERCENT: i16 = 50;
 const JUMP_HISTORY_LIMIT: usize = 100;
 
+type ImageRenderKey = (u64, Rect, (u16, u16, u16, u16), Option<usize>);
+type CropData = (
+    PageBitmapKey,
+    Arc<[u8]>,
+    u32,
+    u32,
+    u32,
+    u32,
+    u16,
+    u16,
+    u16,
+    u16,
+);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunOptions {
     pub watch_mode: bool,
@@ -485,7 +499,7 @@ pub fn run(
     let mut needs_tui_redraw = true;
     let mut outline_open_prev = false;
     let mut cached_window: Option<terminal::WindowSize> = None;
-    let mut last_image_key: Option<(u64, Rect, (u16, u16, u16, u16), Option<usize>)> = None;
+    let mut last_image_key: Option<ImageRenderKey> = None;
     let mut invalidate_kitty_images = false;
     let mut reload_kitty_images = false;
     let allow_kitty_crop =
@@ -1279,18 +1293,7 @@ fn render_layered_kitty_images(
     transport: KittyTransport,
 ) -> io::Result<()> {
     let dark_mode = app.dark_mode();
-    let mut crops_data: Vec<(
-        PageBitmapKey,
-        Arc<[u8]>,
-        u32,
-        u32,
-        u32,
-        u32,
-        u16,
-        u16,
-        u16,
-        u16,
-    )> = Vec::new();
+    let mut crops_data: Vec<CropData> = Vec::new();
     let mut overlays: Vec<PageOverlayFrame> = Vec::new();
 
     if let Some(page_index) = app.presentation_page {

@@ -1596,6 +1596,7 @@ fn project_pdf_rect_edges(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn project_pdf_rect_coords(
     bitmap_width: u32,
     bitmap_height: u32,

@@ -626,10 +626,8 @@ mod tests {
             .map(|handle| handle.join().expect("thread"))
             .collect::<Vec<_>>();
         assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
-        for result in results {
-            if let Ok(server) = result {
-                drop(server);
-            }
+        for server in results.into_iter().flatten() {
+            drop(server);
         }
         assert!(!path.exists());
     }
