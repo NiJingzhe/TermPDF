@@ -8,11 +8,12 @@ It focuses on reader-oriented navigation for kitty-compatible terminals, with im
 
 ## CHANGELOG
 
-### Unreleased
+### 0.6.0
 
-- Added an optional Unix control socket for generic external navigation and cursor/click events.
-- Added `goto` and `highlight` commands with generation validation and bounded client handling.
-- Added structured control events, visual destination feedback, and protocol documentation.
+- Added an optional Unix control socket for editor-independent external navigation and cursor/click events.
+- Added `goto` and `highlight` commands with generation validation, bounded client handling, and visual feedback options.
+- Added structured control events, reload recovery, protocol documentation, and regression coverage.
+- Added the `skills/termpdf/` agent skill with operational rules and a control-socket reference.
 
 ### 0.5.2
 
@@ -150,8 +151,8 @@ termpdf completions fish > ~/.config/fish/completions/termpdf.fish
 Download the archive for your platform from the GitHub Releases page, then extract it:
 
 ```bash
-tar -xzf termpdf-0.5.2-x86_64-unknown-linux-gnu.tar.gz
-cd termpdf-0.5.2-x86_64-unknown-linux-gnu
+tar -xzf termpdf-0.6.0-x86_64-unknown-linux-gnu.tar.gz
+cd termpdf-0.6.0-x86_64-unknown-linux-gnu
 ./termpdf path/to/file.pdf
 ```
 

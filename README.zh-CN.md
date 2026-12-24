@@ -8,6 +8,13 @@ TermPDF 是一个终端 PDF 阅读器，使用 Rust、ratatui、PDFium 和 Kitty
 
 ## 更新日志
 
+### 0.6.0
+
+- 新增可选 Unix control socket，为编辑器和其他外部工具提供独立于具体编辑器的 PDF 导航与点击、光标事件接口。
+- 新增 `goto` 和 `highlight` 命令，支持 generation 校验、受限客户端管理和视觉反馈参数。
+- 新增结构化 control event、reload 恢复、协议文档和回归测试。
+- 新增 `skills/termpdf/` agent skill，包含操作规则和 control socket 参考。
+
 ### 0.5.2
 
 - 修复 Kitty 图形探测回复的读取逻辑，避免终端错误文本泄漏为 TUI 键盘输入；显式渲染覆盖选项会跳过探测。
@@ -144,8 +151,8 @@ termpdf completions fish > ~/.config/fish/completions/termpdf.fish
 从 GitHub Releases 页面下载适合你平台的压缩包，然后解压：
 
 ```bash
-tar -xzf termpdf-0.5.2-x86_64-unknown-linux-gnu.tar.gz
-cd termpdf-0.5.2-x86_64-unknown-linux-gnu
+tar -xzf termpdf-0.6.0-x86_64-unknown-linux-gnu.tar.gz
+cd termpdf-0.6.0-x86_64-unknown-linux-gnu
 ./termpdf path/to/file.pdf
 ```
 
