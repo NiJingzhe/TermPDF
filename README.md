@@ -8,6 +8,12 @@ It focuses on reader-oriented navigation for kitty-compatible terminals, with im
 
 ## CHANGELOG
 
+### Unreleased
+
+- Added an optional Unix control socket for generic external navigation and cursor/click events.
+- Added `goto` and `highlight` commands with generation validation and bounded client handling.
+- Added structured control events, visual destination feedback, and protocol documentation.
+
 ### 0.5.2
 
 - Fixed Kitty graphics probe reply handling so terminal error text cannot leak into TUI keyboard input, and explicit rendering overrides skip the probe.
@@ -231,6 +237,26 @@ If PDFium is not available in the system library path, TermPDF will try the down
 cargo run -- path/to/file.pdf --pdfium-lib /path/to/pdfium
 ```
 
+### External Control Socket
+
+TermPDF can expose an optional Unix domain socket for editor and tool
+integrations:
+
+```bash
+termpdf path/to/file.pdf --watch --control-socket /tmp/termpdf.sock
+```
+
+The protocol is newline-delimited JSON and is editor-independent. It exposes
+the loaded document generation, viewport state, external `goto` and
+non-navigating `highlight` requests, and mouse-click and native-cursor events.
+Visual feedback defaults can be adjusted per request for color, opacity,
+duration, and fixed or adaptive indicator size, and feedback can be disabled.
+The socket is disabled by default, uses a private parent directory, sets mode
+`0600`, and never opens a network port. See
+[docs/control-socket.md](docs/control-socket.md) for the protocol, optional
+settings, coordinate conventions, reload semantics, use cases, and security
+limits.
+
 ## Layout Pack Extraction
 
 TermPDF can extract a stable layout pack for agents, LLMs, search pipelines, and other CLI tools:
@@ -363,6 +389,7 @@ Each release archive contains:
 - `v`: visual character selection
 - `V`: visual line selection
 - `Ctrl-v`: visual block selection
+- `s`: emit the native text cursor to a connected control-socket client
 - `Tab` / `Shift-Tab`: focus the next/previous extracted PDF image
 - `y`: copy the focused image as PNG, or copy the active visual selection as plain text
 - `m<char>` / `` `<char> ``: set and jump to marks

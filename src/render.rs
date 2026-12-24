@@ -15,6 +15,11 @@ pub const SEARCH_HIGHLIGHT_RGBA: [u8; 4] = [255, 235, 59, 96];
 pub const ACTIVE_SEARCH_HIGHLIGHT_RGBA: [u8; 4] = [255, 193, 7, 160];
 pub const SELECTION_HIGHLIGHT_RGBA: [u8; 4] = [3, 169, 244, 120];
 pub const CURSOR_HIGHLIGHT_RGBA: [u8; 4] = SELECTION_HIGHLIGHT_RGBA;
+pub const DESTINATION_INDICATOR_RGB: [u8; 3] = [
+    SELECTION_HIGHLIGHT_RGBA[0],
+    SELECTION_HIGHLIGHT_RGBA[1],
+    SELECTION_HIGHLIGHT_RGBA[2],
+];
 pub const FOLLOW_TAG_BG_RGBA: [u8; 4] = [255, 235, 59, 255];
 pub const FOLLOW_TAG_FG_RGBA: [u8; 4] = [0, 0, 0, 255];
 const FOLLOW_TAG_FONT_SCALE: u32 = 2;
@@ -34,6 +39,7 @@ pub struct CellPixels {
 pub struct ViewportPixels {
     pub area: Rect,
     pub cell: CellPixels,
+    pub cell_pixels_known: bool,
     pub width: u32,
     pub height: u32,
 }
@@ -42,6 +48,13 @@ pub struct ViewportPixels {
 pub struct ViewportOffset {
     pub x: u32,
     pub y: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DestinationIndicator {
+    pub bounds: PdfRect,
+    pub opacity: f32,
+    pub color: [u8; 3],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -266,6 +279,35 @@ pub fn compose_visible_page_frame_with_offsets(
     follow_tags: &[FollowTag],
     frame_offsets: Option<FrameOffsets>,
 ) -> RenderedPage {
+    compose_visible_page_frame_with_offsets_and_indicator(
+        source,
+        page_bbox,
+        cell,
+        dark_mode,
+        passive_highlights,
+        active_highlight,
+        selection_highlights,
+        cursor_highlight,
+        None,
+        follow_tags,
+        frame_offsets,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compose_visible_page_frame_with_offsets_and_indicator(
+    source: &RenderedPage,
+    page_bbox: PdfRect,
+    cell: CellPixels,
+    dark_mode: bool,
+    passive_highlights: &[PdfRect],
+    active_highlight: Option<PdfRect>,
+    selection_highlights: &[PdfRect],
+    cursor_highlight: Option<PdfRect>,
+    indicator: Option<DestinationIndicator>,
+    follow_tags: &[FollowTag],
+    frame_offsets: Option<FrameOffsets>,
+) -> RenderedPage {
     let frame_width = u32::from(source.placement_columns.max(1)) * u32::from(cell.width.max(1));
     let frame_height = u32::from(source.placement_rows.max(1)) * u32::from(cell.height.max(1));
     let mut rgba = vec![0u8; (frame_width * frame_height * 4) as usize];
@@ -377,6 +419,22 @@ pub fn compose_visible_page_frame_with_offsets(
             page_bbox,
             bounds,
             CURSOR_HIGHLIGHT_RGBA,
+        );
+    }
+
+    if let Some(indicator) = indicator {
+        blend_destination_circle(
+            &mut rgba,
+            frame_width,
+            copy_width,
+            copy_height,
+            frame_offset_x,
+            frame_offset_y,
+            source,
+            page_bbox,
+            indicator.bounds,
+            indicator.opacity,
+            indicator.color,
         );
     }
 
@@ -589,11 +647,13 @@ pub fn cell_pixels_known(window: &WindowSize) -> bool {
 }
 
 pub fn viewport_pixels(area: Rect, window: WindowSize) -> ViewportPixels {
+    let cell_pixels_known = cell_pixels_known(&window);
     let cell = estimate_cell_pixels(window);
 
     ViewportPixels {
         area,
         cell,
+        cell_pixels_known,
         width: u32::from(area.width) * u32::from(cell.width),
         height: u32::from(area.height) * u32::from(cell.height),
     }
@@ -918,6 +978,105 @@ fn blend_pdf_rect_highlight(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn blend_destination_circle(
+    rgba: &mut [u8],
+    frame_width: u32,
+    visible_width: u32,
+    visible_height: u32,
+    frame_offset_x: u32,
+    frame_offset_y: u32,
+    source: &RenderedPage,
+    page_bbox: PdfRect,
+    bounds: PdfRect,
+    opacity: f32,
+    color: [u8; 3],
+) {
+    let Some((left, top, right, bottom)) = project_pdf_rect_edges(
+        source.bitmap_width,
+        source.bitmap_height,
+        source.crop_x,
+        source.crop_y,
+        page_bbox,
+        bounds,
+        visible_width,
+        visible_height,
+    ) else {
+        return;
+    };
+    draw_soft_circle(
+        rgba,
+        frame_width,
+        frame_offset_x as i32 + left,
+        frame_offset_y as i32 + top,
+        frame_offset_x as i32 + right,
+        frame_offset_y as i32 + bottom,
+        [
+            frame_offset_x as i32,
+            frame_offset_y as i32,
+            frame_offset_x as i32 + visible_width as i32,
+            frame_offset_y as i32 + visible_height as i32,
+        ],
+        opacity,
+        color,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_soft_circle(
+    rgba: &mut [u8],
+    stride_width: u32,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    clip: [i32; 4],
+    opacity: f32,
+    color: [u8; 3],
+) {
+    if right <= left || bottom <= top || stride_width == 0 {
+        return;
+    }
+    let stride_height = rgba.len() as u32 / (stride_width * 4);
+    let start_x = left.max(clip[0]).max(0) as u32;
+    let start_y = top.max(clip[1]).max(0) as u32;
+    let end_x = right.min(clip[2]).max(0).min(stride_width as i32) as u32;
+    let end_y = bottom.min(clip[3]).max(0).min(stride_height as i32) as u32;
+    if start_x >= end_x || start_y >= end_y {
+        return;
+    }
+    let center_x = (left + right) as f32 / 2.0;
+    let center_y = (top + bottom) as f32 / 2.0;
+    let radius_x = (right - left) as f32 / 2.0;
+    let radius_y = (bottom - top) as f32 / 2.0;
+    for y in start_y..end_y {
+        for x in start_x..end_x {
+            let dx = (x as f32 + 0.5 - center_x) / radius_x;
+            let dy = (y as f32 + 0.5 - center_y) / radius_y;
+            let distance = dx * dx + dy * dy;
+            if distance >= 1.0 {
+                continue;
+            }
+            let radius = distance.sqrt();
+            let falloff = if radius <= 0.5 {
+                1.0
+            } else {
+                let t = ((radius - 0.5) * 2.0).clamp(0.0, 1.0);
+                1.0 - t * t * (3.0 - 2.0 * t)
+            };
+            let alpha = (opacity.clamp(0.0, 1.0) * 255.0 * falloff).round() as u8;
+            if alpha == 0 {
+                continue;
+            }
+            let offset = ((y * stride_width + x) * 4) as usize;
+            blend_rgba_over(
+                &mut rgba[offset..offset + 4],
+                [color[0], color[1], color[2], alpha],
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn blend_follow_tag(
     rgba: &mut [u8],
     frame_width: u32,
@@ -1159,6 +1318,51 @@ pub fn compose_page_overlay_frame(
     cursor_highlight: Option<PdfRect>,
     follow_tags: &[FollowTag],
 ) -> Option<PageOverlayFrame> {
+    compose_page_overlay_frame_with_indicator(
+        page_index,
+        bitmap_width,
+        bitmap_height,
+        crop_x,
+        crop_y,
+        visible_width,
+        visible_height,
+        placement_col,
+        placement_row,
+        frame_offset_x,
+        frame_offset_y,
+        page_bbox,
+        cell,
+        passive_highlights,
+        active_highlight,
+        selection_highlights,
+        cursor_highlight,
+        None,
+        follow_tags,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compose_page_overlay_frame_with_indicator(
+    page_index: usize,
+    bitmap_width: u32,
+    bitmap_height: u32,
+    crop_x: u32,
+    crop_y: u32,
+    visible_width: u32,
+    visible_height: u32,
+    placement_col: u16,
+    placement_row: u16,
+    frame_offset_x: u16,
+    frame_offset_y: u16,
+    page_bbox: PdfRect,
+    cell: CellPixels,
+    passive_highlights: &[PdfRect],
+    active_highlight: Option<PdfRect>,
+    selection_highlights: &[PdfRect],
+    cursor_highlight: Option<PdfRect>,
+    indicator: Option<DestinationIndicator>,
+    follow_tags: &[FollowTag],
+) -> Option<PageOverlayFrame> {
     if visible_width == 0 || visible_height == 0 {
         return None;
     }
@@ -1200,6 +1404,24 @@ pub fn compose_page_overlay_frame(
     if let Some(bounds) = cursor_highlight {
         push_rect(bounds, CURSOR_HIGHLIGHT_RGBA);
     }
+    let indicator_pixels = indicator.and_then(|indicator| {
+        project_pdf_rect_coords(
+            bitmap_width,
+            bitmap_height,
+            crop_x,
+            crop_y,
+            page_bbox,
+            indicator.bounds,
+            visible_width,
+            visible_height,
+        )
+    });
+    if let Some((left, top, right, bottom)) = indicator_pixels {
+        min_x = min_x.min(left);
+        min_y = min_y.min(top);
+        max_x = max_x.max(right);
+        max_y = max_y.max(bottom);
+    }
 
     let mut projected_tags: Vec<(u32, u32, u32, u32, &FollowTag)> = Vec::new();
     for tag in follow_tags {
@@ -1226,7 +1448,7 @@ pub fn compose_page_overlay_frame(
         }
     }
 
-    if rects.is_empty() && projected_tags.is_empty() {
+    if rects.is_empty() && projected_tags.is_empty() && indicator_pixels.is_none() {
         return None;
     }
 
@@ -1280,6 +1502,32 @@ pub fn compose_page_overlay_frame(
         }
     }
 
+    if indicator_pixels.is_some()
+        && let Some(indicator) = indicator
+        && let Some((left, top, right, bottom)) = project_pdf_rect_edges(
+            bitmap_width,
+            bitmap_height,
+            crop_x,
+            crop_y,
+            page_bbox,
+            indicator.bounds,
+            visible_width,
+            visible_height,
+        )
+    {
+        draw_soft_circle(
+            &mut rgba,
+            width,
+            left - min_x as i32,
+            top - min_y as i32,
+            right - min_x as i32,
+            bottom - min_y as i32,
+            [0, 0, width as i32, height as i32],
+            indicator.opacity,
+            indicator.color,
+        );
+    }
+
     let cell_w = u32::from(cell.width.max(1));
     let cell_h = u32::from(cell.height.max(1));
     let screen_x = u32::from(placement_col) * cell_w + u32::from(frame_offset_x) + min_x;
@@ -1317,7 +1565,7 @@ fn project_pdf_rect_to_visible_pixels(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn project_pdf_rect_coords(
+fn project_pdf_rect_edges(
     bitmap_width: u32,
     bitmap_height: u32,
     crop_x: u32,
@@ -1326,7 +1574,7 @@ fn project_pdf_rect_coords(
     bounds: PdfRect,
     visible_width: u32,
     visible_height: u32,
-) -> Option<(u32, u32, u32, u32)> {
+) -> Option<(i32, i32, i32, i32)> {
     if page_bbox.width <= 0.0
         || page_bbox.height <= 0.0
         || visible_width == 0
@@ -1340,24 +1588,45 @@ fn project_pdf_rect_coords(
     let projected_top = (page_bbox.height - (bounds.y + bounds.height)).max(0.0);
     let projected_bottom = (page_bbox.height - bounds.y).max(0.0);
 
-    let left = (bounds.x * scale_x).floor() as i32 - crop_x as i32;
-    let top = (projected_top * scale_y).floor() as i32 - crop_y as i32;
-    let right = ((bounds.x + bounds.width) * scale_x).ceil() as i32 - crop_x as i32;
-    let bottom = (projected_bottom * scale_y).ceil() as i32 - crop_y as i32;
+    Some((
+        (bounds.x * scale_x).floor() as i32 - crop_x as i32,
+        (projected_top * scale_y).floor() as i32 - crop_y as i32,
+        ((bounds.x + bounds.width) * scale_x).ceil() as i32 - crop_x as i32,
+        (projected_bottom * scale_y).ceil() as i32 - crop_y as i32,
+    ))
+}
 
+#[allow(clippy::too_many_arguments)]
+fn project_pdf_rect_coords(
+    bitmap_width: u32,
+    bitmap_height: u32,
+    crop_x: u32,
+    crop_y: u32,
+    page_bbox: PdfRect,
+    bounds: PdfRect,
+    visible_width: u32,
+    visible_height: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let (left, top, right, bottom) = project_pdf_rect_edges(
+        bitmap_width,
+        bitmap_height,
+        crop_x,
+        crop_y,
+        page_bbox,
+        bounds,
+        visible_width,
+        visible_height,
+    )?;
     let clamped_left = left.max(0) as u32;
     let clamped_top = top.max(0) as u32;
-    let clamped_right = right.max(0) as u32;
-    let clamped_bottom = bottom.max(0) as u32;
+    let clamped_right = right.max(0).min(visible_width as i32) as u32;
+    let clamped_bottom = bottom.max(0).min(visible_height as i32) as u32;
 
-    let clipped_right = clamped_right.min(visible_width);
-    let clipped_bottom = clamped_bottom.min(visible_height);
-
-    if clamped_left >= clipped_right || clamped_top >= clipped_bottom {
+    if clamped_left >= clamped_right || clamped_top >= clamped_bottom {
         return None;
     }
 
-    Some((clamped_left, clamped_top, clipped_right, clipped_bottom))
+    Some((clamped_left, clamped_top, clamped_right, clamped_bottom))
 }
 
 fn blend_rgba_over(dst: &mut [u8], src: [u8; 4]) {

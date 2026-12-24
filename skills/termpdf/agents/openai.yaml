@@ -1,0 +1,6 @@
+# How to read: load SKILL.md first, then read references/control-socket.md only for exact protocol details.
+# MUST: keep this metadata aligned with the termpdf control-socket skill.
+interface:
+  display_name: "TermPDF"
+  short_description: "Operate TermPDF through its local control socket"
+  default_prompt: "Use $termpdf to inspect, navigate, highlight, or receive events from an open TermPDF viewer."

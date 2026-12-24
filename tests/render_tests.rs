@@ -1,13 +1,14 @@
 use ratatui::layout::Rect;
 use termpdf::document::{Document, Page, PdfRect};
 use termpdf::render::{
-    ACTIVE_SEARCH_HIGHLIGHT_RGBA, CellPixels, DocumentLayout, DocumentLayoutPage, FrameOffsets,
-    OverlayPlacement, PageBitmapCache, PageBitmapKey, PageRenderCache, PageRenderInfo,
-    RenderedPage, SEARCH_HIGHLIGHT_RGBA, ViewportOffset, ViewportPixels, build_document_layout,
-    build_highlight_mask, build_page_render_plan, build_visible_page_plans,
-    compose_page_overlay_frame, compose_visible_page_frame,
-    compose_visible_page_frame_with_offsets, current_page_for_scroll, invert_rgba_in_place,
-    viewport_pixels,
+    ACTIVE_SEARCH_HIGHLIGHT_RGBA, CellPixels, DESTINATION_INDICATOR_RGB, DestinationIndicator,
+    DocumentLayout, DocumentLayoutPage, FrameOffsets, OverlayPlacement, PageBitmapCache,
+    PageBitmapKey, PageRenderCache, PageRenderInfo, RenderedPage, SEARCH_HIGHLIGHT_RGBA,
+    ViewportOffset, ViewportPixels, build_document_layout, build_highlight_mask,
+    build_page_render_plan, build_visible_page_plans, compose_page_overlay_frame,
+    compose_page_overlay_frame_with_indicator, compose_visible_page_frame,
+    compose_visible_page_frame_with_offsets, compose_visible_page_frame_with_offsets_and_indicator,
+    current_page_for_scroll, invert_rgba_in_place, viewport_pixels,
 };
 
 #[test]
@@ -64,6 +65,7 @@ fn build_page_render_plan_preserves_page_aspect_ratio() {
             width: 8,
             height: 20,
         },
+        cell_pixels_known: true,
         width: 800,
         height: 400,
     };
@@ -96,6 +98,7 @@ fn build_page_render_plan_zooms_bitmap_but_keeps_same_visible_crop() {
             width: 8,
             height: 20,
         },
+        cell_pixels_known: true,
         width: 800,
         height: 400,
     };
@@ -127,6 +130,7 @@ fn build_page_render_plan_scales_down_below_100_percent() {
             width: 8,
             height: 20,
         },
+        cell_pixels_known: true,
         width: 800,
         height: 400,
     };
@@ -156,6 +160,7 @@ fn build_page_render_plan_applies_viewport_offset_and_clamps_crop_origin() {
             width: 8,
             height: 20,
         },
+        cell_pixels_known: true,
         width: 800,
         height: 400,
     };
@@ -187,6 +192,7 @@ fn build_page_render_plan_centers_page_inside_viewport() {
             width: 8,
             height: 16,
         },
+        cell_pixels_known: true,
         width: 240,
         height: 320,
     };
@@ -216,6 +222,7 @@ fn build_page_render_plan_zoom_is_anchored_to_viewport_center() {
             width: 8,
             height: 20,
         },
+        cell_pixels_known: true,
         width: 800,
         height: 400,
     };
@@ -250,6 +257,7 @@ fn build_document_layout_stacks_pages_vertically() {
             width: 8,
             height: 20,
         },
+        cell_pixels_known: true,
         width: 800,
         height: 400,
     };
@@ -277,6 +285,7 @@ fn current_page_for_scroll_uses_viewport_center() {
             width: 8,
             height: 20,
         },
+        cell_pixels_known: true,
         width: 800,
         height: 400,
     };
@@ -303,6 +312,7 @@ fn build_visible_page_plans_only_returns_pages_with_visible_clipped_region() {
             width: 8,
             height: 20,
         },
+        cell_pixels_known: true,
         width: 800,
         height: 400,
     };
@@ -1028,4 +1038,128 @@ fn page_bitmap_cache_evicts_lru_and_hits_on_touch() {
     assert!(cache.contains(k0));
     assert!(!cache.contains(k1));
     assert!(cache.contains(k2));
+}
+
+#[test]
+fn compose_visible_page_frame_draws_a_localized_destination_indicator() {
+    let source = RenderedPage {
+        page_index: 0,
+        placement_col: 0,
+        placement_row: 0,
+        bitmap_width: 100,
+        bitmap_height: 100,
+        crop_x: 0,
+        crop_y: 0,
+        crop_width: 100,
+        crop_height: 100,
+        placement_columns: 10,
+        placement_rows: 10,
+        rgba: vec![255; 100 * 100 * 4],
+    };
+    let indicator = DestinationIndicator {
+        bounds: PdfRect::new(40.0, 40.0, 20.0, 20.0),
+        opacity: 0.45,
+        color: DESTINATION_INDICATOR_RGB,
+    };
+
+    let frame = compose_visible_page_frame_with_offsets_and_indicator(
+        &source,
+        PdfRect::new(0.0, 0.0, 100.0, 100.0),
+        CellPixels {
+            width: 10,
+            height: 10,
+        },
+        false,
+        &[],
+        None,
+        &[],
+        None,
+        Some(indicator),
+        &[],
+        None,
+    );
+
+    let pixel = |x: usize, y: usize| {
+        let index = (y * 100 + x) * 4;
+        &frame.rgba[index..index + 4]
+    };
+    assert_ne!(pixel(50, 50), [255, 255, 255, 255]);
+    assert_ne!(pixel(45, 45), [255, 255, 255, 255]);
+    assert_eq!(pixel(10, 50), [255, 255, 255, 255]);
+}
+
+#[test]
+fn destination_indicator_has_a_uniform_inner_half_and_soft_outer_fade() {
+    let overlay = compose_page_overlay_frame_with_indicator(
+        0,
+        44,
+        44,
+        0,
+        0,
+        44,
+        44,
+        0,
+        0,
+        0,
+        0,
+        PdfRect::new(0.0, 0.0, 44.0, 44.0),
+        CellPixels {
+            width: 1,
+            height: 1,
+        },
+        &[],
+        None,
+        &[],
+        None,
+        Some(DestinationIndicator {
+            bounds: PdfRect::new(0.0, 0.0, 44.0, 44.0),
+            opacity: 0.45,
+            color: DESTINATION_INDICATOR_RGB,
+        }),
+        &[],
+    )
+    .expect("indicator overlay");
+
+    let alpha = |x: usize, y: usize| overlay.rgba[(y * 44 + x) * 4 + 3];
+    assert_eq!(alpha(22, 22), 115);
+    assert_eq!(alpha(30, 22), 115);
+    let outer = alpha(38, 22);
+    assert!(outer > 0 && outer < 115, "outer alpha {outer}");
+}
+
+#[test]
+fn destination_indicator_honors_a_custom_rgb_color() {
+    let overlay = compose_page_overlay_frame_with_indicator(
+        0,
+        10,
+        10,
+        0,
+        0,
+        10,
+        10,
+        0,
+        0,
+        0,
+        0,
+        PdfRect::new(0.0, 0.0, 10.0, 10.0),
+        CellPixels {
+            width: 1,
+            height: 1,
+        },
+        &[],
+        None,
+        &[],
+        None,
+        Some(DestinationIndicator {
+            bounds: PdfRect::new(0.0, 0.0, 10.0, 10.0),
+            opacity: 0.45,
+            color: [0xE9, 0x9C, 0x26],
+        }),
+        &[],
+    )
+    .expect("indicator overlay");
+
+    let center = (((5 * 10) + 5) * 4) as usize;
+    assert_eq!(&overlay.rgba[center..center + 3], &[0xE9, 0x9C, 0x26]);
+    assert_eq!(overlay.rgba[center + 3], 115);
 }

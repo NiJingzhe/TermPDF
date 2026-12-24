@@ -17,6 +17,7 @@ fn parses_default_view_command() {
             dark_mode: false,
             watch_mode: false,
             kitty_override: None,
+            control_socket: None,
         })
     );
 }
@@ -44,6 +45,7 @@ fn parses_view_flags_and_pdfium_library() {
             dark_mode: true,
             watch_mode: true,
             kitty_override: None,
+            control_socket: None,
         })
     );
 }
@@ -61,6 +63,7 @@ fn parses_force_kitty_flag() {
             dark_mode: false,
             watch_mode: false,
             kitty_override: Some(true),
+            control_socket: None,
         })
     );
 }
@@ -78,6 +81,7 @@ fn parses_text_only_flag() {
             dark_mode: false,
             watch_mode: false,
             kitty_override: Some(false),
+            control_socket: None,
         })
     );
 }
@@ -354,4 +358,48 @@ fn generates_zsh_and_fish_completion_scripts() {
     assert!(fish.contains("complete -c termpdf"));
     assert!(fish.contains("completions"));
     assert!(fish.contains("pdfium-lib"));
+}
+
+#[test]
+fn parses_control_socket_flag() {
+    let parsed = TermpdfCommand::parse_for_tests(
+        [
+            "termpdf",
+            "sample.pdf",
+            "--watch",
+            "--control-socket",
+            "/tmp/termpdf.sock",
+        ],
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(
+        parsed,
+        TermpdfCommand::View(PdfBackendOptions {
+            pdf_path: PathBuf::from("sample.pdf"),
+            pdfium_lib_path: None,
+            dark_mode: false,
+            watch_mode: true,
+            kitty_override: None,
+            control_socket: Some(PathBuf::from("/tmp/termpdf.sock")),
+        })
+    );
+}
+
+#[test]
+fn rejects_control_socket_for_subcommands() {
+    assert!(
+        TermpdfCommand::parse_for_tests(
+            [
+                "termpdf",
+                "extract",
+                "sample.pdf",
+                "--control-socket",
+                "/tmp/termpdf.sock",
+            ],
+            None,
+        )
+        .is_err()
+    );
 }

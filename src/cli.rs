@@ -128,6 +128,14 @@ struct CliOptions {
         help = "Skip image rendering and use text-only output even when the terminal supports graphics"
     )]
     text_only: bool,
+
+    #[arg(
+        long = "control-socket",
+        value_name = "PATH",
+        value_hint = ValueHint::AnyPath,
+        help = "Expose a newline-delimited JSON control socket for external navigation and click events"
+    )]
+    control_socket: Option<PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -273,8 +281,8 @@ impl TermpdfCommand {
                 if cli.watch_mode {
                     bail!("--watch is only valid when opening the terminal viewer");
                 }
-                if cli.dark_mode || cli.force_kitty || cli.text_only {
-                    bail!("--dark, --force-kitty, and --text-only are only valid when opening the terminal viewer");
+                if cli.dark_mode || cli.force_kitty || cli.text_only || cli.control_socket.is_some() {
+                    bail!("viewer options are only valid when opening the terminal viewer");
                 }
 
                 Ok(Self::Extract(ExtractOptions {
@@ -296,8 +304,8 @@ impl TermpdfCommand {
                 if cli.watch_mode {
                     bail!("--watch is only valid when opening the terminal viewer");
                 }
-                if cli.dark_mode || cli.force_kitty || cli.text_only {
-                    bail!("--dark, --force-kitty, and --text-only are only valid when opening the terminal viewer");
+                if cli.dark_mode || cli.force_kitty || cli.text_only || cli.control_socket.is_some() {
+                    bail!("viewer options are only valid when opening the terminal viewer");
                 }
                 if explicit_parent_pdfium_lib_path {
                     bail!("--pdfium-lib is only valid for commands that open a PDF");
@@ -323,6 +331,7 @@ impl TermpdfCommand {
                     || cli.dark_mode
                     || cli.force_kitty
                     || cli.text_only
+                    || cli.control_socket.is_some()
                     || explicit_parent_pdfium_lib_path
                 {
                     bail!("viewer options are not valid when generating completions");
@@ -344,6 +353,7 @@ impl TermpdfCommand {
                 } else {
                     None
                 },
+                control_socket: cli.control_socket,
             })),
         }
     }

@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
+use termpdf::app::App;
 use termpdf::document::{LinkTarget, PdfRect};
 use termpdf::pdf::PdfBackend;
 use termpdf::pdf::{PdfBackendOptions, resolve_pdfium_lib_path_for_tests};
@@ -322,6 +323,10 @@ fn rotated_pages_use_displayed_page_dimensions() {
             assert!(glyph.bbox.y + glyph.bbox.height <= page.bbox.height);
         }
     }
+
+    let mut app = App::new(session.document().clone());
+    assert!(app.navigate_to_page_point(0, 100.0, 190.0));
+    assert_eq!(app.text_cursor().glyph, 0);
 }
 
 #[test]

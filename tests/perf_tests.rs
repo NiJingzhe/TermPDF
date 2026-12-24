@@ -30,6 +30,7 @@ fn bench_compare_legacy_vs_layered_pipeline() {
             width: 10,
             height: 20,
         },
+        cell_pixels_known: true,
         width: 1600,
         height: 960,
     };

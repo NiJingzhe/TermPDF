@@ -3,10 +3,16 @@ mod common;
 use std::fs;
 use std::path::PathBuf;
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Rect;
-use termpdf::app::{App, Mode};
-use termpdf::document::{Document, LinkTarget, Page, PageLink, PdfImage, PdfMatrix, PdfRect};
+use termpdf::app::{
+    App, IndicatorSize, Mode, NavigationError, NavigationOptions, VisualFeedbackOptions,
+};
+use termpdf::document::{
+    Document, Glyph, LinkTarget, Page, PageLink, PdfImage, PdfLine, PdfMatrix, PdfRect,
+};
 use termpdf::render::{CellPixels, ViewportPixels, build_document_layout, current_page_for_scroll};
 
 #[test]
@@ -1279,6 +1285,7 @@ fn current_view_anchor(app: &App) -> ViewAnchor {
             width: 8,
             height: 20,
         },
+        cell_pixels_known: true,
         width: 800,
         height: 400,
     };
@@ -1293,4 +1300,574 @@ fn current_view_anchor(app: &App) -> ViewAnchor {
             / page_layout.bitmap_height.max(1) as f32)
             .clamp(0.0, 1.0),
     }
+}
+
+fn tall_page(page: usize, bbox: PdfRect) -> Page {
+    let glyphs = vec![
+        Glyph {
+            ch: 'A',
+            bbox: PdfRect::new(bbox.x + 10.0, bbox.y + bbox.height - 30.0, 10.0, 20.0),
+            page,
+        },
+        Glyph {
+            ch: 'B',
+            bbox: PdfRect::new(bbox.x + 10.0, bbox.y + bbox.height / 2.0, 10.0, 20.0),
+            page,
+        },
+        Glyph {
+            ch: 'C',
+            bbox: PdfRect::new(bbox.x + 10.0, bbox.y + 20.0, 10.0, 20.0),
+            page,
+        },
+    ];
+    Page {
+        lines: vec![PdfLine {
+            bbox: PdfRect::new(bbox.x + 10.0, bbox.y + 20.0, 10.0, bbox.height - 50.0),
+            glyphs,
+        }],
+        bbox,
+        links: Vec::new(),
+        images: Vec::new(),
+    }
+}
+
+fn tall_document() -> Document {
+    Document {
+        outline: Vec::new(),
+        pages: vec![
+            tall_page(0, PdfRect::new(0.0, 0.0, 200.0, 400.0)),
+            tall_page(1, PdfRect::new(0.0, 0.0, 200.0, 400.0)),
+        ],
+    }
+}
+
+fn wide_document() -> Document {
+    let glyphs = [100.0, 500.0, 895.0]
+        .into_iter()
+        .map(|x| Glyph {
+            ch: 'W',
+            bbox: PdfRect::new(x, 200.0, 10.0, 20.0),
+            page: 0,
+        })
+        .collect::<Vec<_>>();
+    Document {
+        outline: Vec::new(),
+        pages: vec![Page {
+            lines: vec![PdfLine {
+                bbox: PdfRect::new(100.0, 200.0, 805.0, 20.0),
+                glyphs,
+            }],
+            bbox: PdfRect::new(0.0, 0.0, 1000.0, 400.0),
+            links: Vec::new(),
+            images: Vec::new(),
+        }],
+    }
+}
+
+fn offset_document() -> Document {
+    Document {
+        outline: Vec::new(),
+        pages: vec![tall_page(0, PdfRect::new(50.0, 40.0, 200.0, 400.0))],
+    }
+}
+
+#[test]
+fn external_navigation_anchors_targets_outside_the_dead_zone() {
+    let mut app = App::new(tall_document());
+
+    assert!(app.navigate_to_page_point(0, 15.0, 200.0));
+    assert_eq!(app.viewport_offset().y, 30);
+
+    // The target is now inside the dead zone around the anchor, so the
+    // viewport must not move again.
+    assert!(app.navigate_to_page_point(0, 15.0, 200.0));
+    assert_eq!(app.viewport_offset().y, 30);
+}
+
+#[test]
+fn external_navigation_respects_top_and_bottom_page_boundaries() {
+    let mut app = App::new(tall_document());
+
+    assert!(app.navigate_to_page_point(0, 100.0, 395.0));
+    assert_eq!(app.viewport_offset().y, 0);
+
+    assert!(app.navigate_to_page_point(1, 100.0, 10.0));
+    let offset = app.viewport_offset().y;
+    assert_eq!(offset, 424);
+    assert!(offset <= 814 && 814 < offset + 400);
+}
+
+#[test]
+fn external_navigation_scrolls_horizontally_only_when_needed() {
+    let mut app = App::new(wide_document());
+
+    assert!(app.navigate_to_page_point(0, 900.0, 200.0));
+    assert_eq!(app.viewport_offset().x, 200);
+
+    let before = app.viewport_offset().x;
+    assert!(app.navigate_to_page_point(0, 500.0, 200.0));
+    assert_eq!(app.viewport_offset().x, before);
+}
+
+#[test]
+fn external_navigation_uses_page_relative_coordinates_with_nonzero_origin() {
+    let mut app = App::new(offset_document());
+
+    assert!(app.navigate_to_page_point(0, 65.0, 240.0));
+    assert_eq!(app.text_cursor().glyph, 1);
+}
+
+#[test]
+fn external_navigation_keeps_exact_coordinates_when_no_glyph_is_nearby() {
+    let mut app = App::new(tall_document());
+    let result = app
+        .navigate_to_page_point_with_options(0, 100.0, 100.0, NavigationOptions::default())
+        .expect("navigation");
+
+    assert!(!result.text_cursor);
+    assert!((result.x - 100.0).abs() < 0.01, "{result:?}");
+    assert!((result.y - 100.0).abs() < 0.01, "{result:?}");
+    let (_, bounds) = app.external_indicator_bounds().expect("indicator");
+    assert!(bounds.x < 100.0 && bounds.x + bounds.width > 100.0);
+    assert!(bounds.y < 100.0 && bounds.y + bounds.height > 100.0);
+}
+
+#[test]
+fn external_navigation_can_disable_cursor_snapping() {
+    let mut app = App::new(tall_document());
+    let options = NavigationOptions {
+        snap: false,
+        ..NavigationOptions::default()
+    };
+    let result = app
+        .navigate_to_page_point_with_options(0, 15.0, 210.0, options)
+        .expect("navigation");
+
+    assert!(!result.text_cursor);
+    assert!((result.x - 15.0).abs() < 0.01, "{result:?}");
+    assert!((result.y - 210.0).abs() < 0.01, "{result:?}");
+}
+
+#[test]
+fn external_navigation_reveals_targets_outside_the_viewport_even_in_a_large_dead_zone() {
+    let mut app = App::new(tall_document());
+    let options = NavigationOptions {
+        anchor: 0.9,
+        dead_zone: 0.5,
+        snap: false,
+        ..NavigationOptions::default()
+    };
+    app.navigate_to_page_point_with_options(1, 100.0, 395.0, options)
+        .expect("navigation");
+
+    assert!(app.viewport_offset().y > 0);
+}
+
+#[test]
+fn external_navigation_ignores_unknown_pages() {
+    let mut app = App::new(tall_document());
+    assert!(!app.navigate_to_page_point(2, 10.0, 10.0));
+}
+
+#[test]
+fn page_point_at_cell_maps_visible_cells_and_skips_gaps() {
+    let mut app = App::new(tall_document());
+    assert!(app.navigate_to_page_point(0, 15.0, 200.0));
+
+    let point = app.page_point_at_cell(50, 8).expect("cursor cell");
+    assert_eq!(point.page_index, 0);
+    assert!((point.x - 100.0).abs() < 0.01, "{point:?}");
+    assert!((point.y - 210.0).abs() < 0.01, "{point:?}");
+
+    assert_eq!(app.page_point_at_cell(50, 18).unwrap().page_index, 0);
+    assert!(app.page_point_at_cell(50, 19).is_none());
+}
+
+#[test]
+fn keyboard_navigation_event_reports_the_native_cursor() {
+    let mut app = App::new(tall_document());
+    assert!(app.navigate_to_page_point(0, 15.0, 200.0));
+
+    app.handle_key(KeyEvent::from(KeyCode::Char('s')));
+    let point = app.take_external_cursor().expect("cursor event");
+    assert_eq!(point.page_index, 0);
+    assert!((point.x - 15.0).abs() < 0.01, "{point:?}");
+    assert!((point.y - 210.0).abs() < 0.01, "{point:?}");
+}
+
+#[test]
+fn external_indicator_is_localized_replaced_and_does_not_select_text() {
+    let mut app = App::new(tall_document());
+    let result = app
+        .navigate_to_page_point_with_options(0, 15.0, 200.0, NavigationOptions::default())
+        .expect("navigation");
+    assert!(result.text_cursor);
+    assert!((result.x - 15.0).abs() < 0.01, "{result:?}");
+    assert!((result.y - 210.0).abs() < 0.01, "{result:?}");
+
+    let glyph = app.document().pages[0].lines[0].glyphs[1].bbox;
+    let normal_cursor = app.cursor_bounds_for_page(0).expect("native cursor");
+    assert_eq!(normal_cursor.width, glyph.width);
+    let (_, first) = app.external_indicator_bounds().expect("indicator");
+    assert!((first.width - 44.0).abs() < 0.01, "{first:?}");
+    assert!(first.width > normal_cursor.width);
+    assert!(first.height > normal_cursor.height);
+    assert!(app.selection_ranges().is_empty());
+
+    assert!(app.navigate_to_page_point(0, 15.0, 20.0));
+    let (_, second) = app.external_indicator_bounds().expect("replaced indicator");
+    assert!(second.y < first.y);
+}
+
+#[test]
+fn external_indicator_keeps_screen_size_across_zoom() {
+    let mut app = App::new(tall_document());
+    assert!(app.navigate_to_page_point(0, 15.0, 200.0));
+    let (_, before) = app.external_indicator_bounds().expect("indicator");
+    let result = app
+        .navigate_to_page_point_with_options(0, 15.0, 200.0, NavigationOptions::default())
+        .expect("navigation");
+    assert!(result.text_cursor);
+
+    app.handle_key(KeyEvent::from(KeyCode::Char('=')));
+    app.handle_key(KeyEvent::from(KeyCode::Char('=')));
+    let (_, after) = app
+        .external_indicator_bounds()
+        .expect("indicator after zoom");
+    assert!(
+        (before.width / after.width - 1.5).abs() < 0.02,
+        "before={before:?} after={after:?}"
+    );
+    assert!(
+        (before.height / after.height - 1.5).abs() < 0.02,
+        "before={before:?} after={after:?}"
+    );
+}
+
+#[test]
+fn external_indicator_expires_without_changing_the_cursor() {
+    let mut app = App::new(tall_document());
+    assert!(app.navigate_to_page_point(0, 15.0, 200.0));
+    assert!(app.external_indicator_bounds().is_some());
+    let glyph = app.document().pages[0].lines[0].glyphs[1].bbox;
+
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(app.clear_expired_external_indicator());
+
+    assert!(app.external_indicator_bounds().is_none());
+    let normal = app.cursor_bounds_for_page(0).expect("native cursor");
+    assert_eq!(normal.width, glyph.width);
+}
+
+#[test]
+fn document_replacement_invalidates_the_external_indicator() {
+    let mut app = App::new(tall_document());
+    assert!(app.navigate_to_page_point(0, 15.0, 200.0));
+    assert!(app.external_indicator_bounds().is_some());
+
+    app.replace_document_preserving_view_position(tall_document());
+    assert!(app.external_indicator_bounds().is_none());
+    assert!(!app.clear_expired_external_indicator());
+}
+
+#[test]
+fn external_navigation_can_disable_visual_feedback() {
+    let mut app = App::new(tall_document());
+    let options = NavigationOptions {
+        visual: VisualFeedbackOptions {
+            feedback: std::time::Duration::ZERO,
+            ..VisualFeedbackOptions::default()
+        },
+        ..NavigationOptions::default()
+    };
+    let result = app
+        .navigate_to_page_point_with_options(0, 15.0, 200.0, options)
+        .expect("navigation");
+
+    assert!(result.text_cursor);
+    assert!(app.external_indicator_bounds().is_none());
+}
+
+#[test]
+fn external_navigation_declines_non_normal_modes_without_changing_state() {
+    let mut app = App::new(tall_document());
+    app.handle_key(KeyEvent::from(KeyCode::Char('/')));
+    app.handle_key(KeyEvent::from(KeyCode::Char('b')));
+    let before = app.text_cursor();
+    let error = app
+        .navigate_to_page_point_with_options(0, 15.0, 200.0, NavigationOptions::default())
+        .expect_err("search mode must decline navigation");
+    assert_eq!(error, NavigationError::Unavailable("search"));
+    assert_eq!(app.mode(), Mode::Search);
+    assert_eq!(app.text_cursor(), before);
+    assert!(app.external_indicator_bounds().is_none());
+
+    let mut visual = App::new(tall_document());
+    visual.handle_key(KeyEvent::from(KeyCode::Char('v')));
+    let error = visual
+        .navigate_to_page_point_with_options(0, 15.0, 200.0, NavigationOptions::default())
+        .expect_err("visual mode must decline navigation");
+    assert_eq!(error, NavigationError::Unavailable("visual"));
+    assert_eq!(visual.mode(), Mode::Visual);
+}
+
+#[test]
+fn external_navigation_marks_glyph_free_pages_at_the_requested_point() {
+    let document = Document {
+        outline: Vec::new(),
+        pages: vec![Page {
+            lines: Vec::new(),
+            bbox: PdfRect::new(0.0, 0.0, 200.0, 400.0),
+            links: Vec::new(),
+            images: Vec::new(),
+        }],
+    };
+    let mut app = App::new(document);
+    let result = app
+        .navigate_to_page_point_with_options(0, 120.0, 300.0, NavigationOptions::default())
+        .expect("navigation");
+    assert!(!result.text_cursor);
+    assert!((result.x - 120.0).abs() < 0.01, "{result:?}");
+    assert!((result.y - 300.0).abs() < 0.01, "{result:?}");
+    let (page, bounds) = app.external_indicator_bounds().expect("indicator");
+    assert_eq!(page, 0);
+    assert!(bounds.x < 120.0 && bounds.x + bounds.width > 120.0);
+    assert!(bounds.y < 300.0 && bounds.y + bounds.height > 300.0);
+}
+
+fn test_viewport(cell_height: u16, known: bool) -> ViewportPixels {
+    ViewportPixels {
+        area: Rect::new(0, 0, 100, 20),
+        cell: CellPixels {
+            width: 8,
+            height: cell_height,
+        },
+        cell_pixels_known: known,
+        width: 800,
+        height: 20 * u32::from(cell_height),
+    }
+}
+
+fn indicator_screen_diameter(
+    app: &App,
+    viewport: ViewportPixels,
+    page_index: usize,
+    bounds: PdfRect,
+) -> f32 {
+    let layout = build_document_layout(app.document(), viewport, app.zoom_factor());
+    let page_layout = layout.pages[page_index];
+    let scale_x =
+        app.document().pages[page_index].bbox.width / page_layout.bitmap_width.max(1) as f32;
+    bounds.width / scale_x
+}
+
+#[test]
+fn external_highlight_keeps_the_exact_point_and_never_navigates() {
+    let mut app = App::new(tall_document());
+    assert!(app.navigate_to_page_point(0, 15.0, 200.0));
+    let offset = app.viewport_offset();
+    let cursor = app.text_cursor();
+    let zoom = app.zoom_percent();
+
+    let result = app
+        .highlight_page_point_with_options(0, 17.0, 213.0, VisualFeedbackOptions::default())
+        .expect("highlight");
+
+    assert_eq!(result.page_index, 0);
+    assert!((result.x - 17.0).abs() < 0.01, "{result:?}");
+    assert!((result.y - 213.0).abs() < 0.01, "{result:?}");
+    assert_eq!(app.viewport_offset(), offset);
+    assert_eq!(app.text_cursor(), cursor);
+    assert_eq!(app.zoom_percent(), zoom);
+    assert_eq!(app.mode(), Mode::Normal);
+    assert!(app.selection_ranges().is_empty());
+    assert!(app.take_external_click().is_none());
+    assert!(app.take_external_cursor().is_none());
+
+    let (_, bounds) = app.external_indicator_bounds().expect("indicator");
+    let center_x = bounds.x + bounds.width / 2.0;
+    let center_y = bounds.y + bounds.height / 2.0;
+    assert!((center_x - 17.0).abs() < 0.01, "{bounds:?}");
+    assert!((center_y - 213.0).abs() < 0.01, "{bounds:?}");
+}
+
+#[test]
+fn external_highlight_does_not_scroll_to_an_invisible_point() {
+    let mut app = App::new(tall_document());
+    let offset = app.viewport_offset();
+
+    let result = app
+        .highlight_page_point_with_options(1, 100.0, 200.0, VisualFeedbackOptions::default())
+        .expect("highlight");
+
+    assert_eq!(result.page_index, 1);
+    assert_eq!(app.viewport_offset(), offset);
+    let (page, _) = app.external_indicator_bounds().expect("indicator");
+    assert_eq!(page, 1);
+}
+
+#[test]
+fn external_highlight_replaces_and_expires_like_goto_feedback() {
+    let mut app = App::new(tall_document());
+    app.highlight_page_point_with_options(0, 15.0, 200.0, VisualFeedbackOptions::default())
+        .expect("first highlight");
+    let (_, first) = app.external_indicator_bounds().expect("indicator");
+
+    app.highlight_page_point_with_options(0, 15.0, 20.0, VisualFeedbackOptions::default())
+        .expect("second highlight");
+    let (_, second) = app.external_indicator_bounds().expect("replacement");
+    assert!(second.y < first.y);
+
+    let short = VisualFeedbackOptions {
+        feedback: std::time::Duration::from_millis(20),
+        ..VisualFeedbackOptions::default()
+    };
+    app.highlight_page_point_with_options(0, 15.0, 200.0, short)
+        .expect("short highlight");
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    assert!(app.clear_expired_external_indicator());
+    assert!(app.external_indicator_bounds().is_none());
+}
+
+#[test]
+fn external_highlight_is_cleared_when_the_document_is_replaced() {
+    let mut app = App::new(tall_document());
+    app.highlight_page_point_with_options(0, 15.0, 200.0, VisualFeedbackOptions::default())
+        .expect("highlight");
+    assert!(app.external_indicator_bounds().is_some());
+
+    app.replace_document_preserving_view_position(tall_document());
+    assert!(app.external_indicator_bounds().is_none());
+    assert!(!app.clear_expired_external_indicator());
+}
+
+#[test]
+fn fixed_numeric_indicator_size_overrides_the_default() {
+    let mut app = App::new(tall_document());
+    let visual = VisualFeedbackOptions {
+        indicator_px: Some(IndicatorSize::Fixed(24)),
+        ..VisualFeedbackOptions::default()
+    };
+    app.highlight_page_point_with_options(0, 100.0, 100.0, visual)
+        .expect("highlight");
+
+    let (_, bounds) = app.external_indicator_bounds().expect("indicator");
+    assert!((bounds.width - 24.0).abs() < 0.01, "{bounds:?}");
+    assert!((bounds.height - 24.0).abs() < 0.01, "{bounds:?}");
+}
+
+#[test]
+fn adaptive_indicator_size_tracks_cell_geometry_while_active() {
+    let mut app = App::new(tall_document());
+    let visual = VisualFeedbackOptions {
+        indicator_px: Some(IndicatorSize::Adaptive {
+            scale: 3.0,
+            min: 24,
+            max: 64,
+        }),
+        ..VisualFeedbackOptions::default()
+    };
+
+    app.update_viewport(test_viewport(10, true));
+    app.highlight_page_point_with_options(0, 100.0, 100.0, visual)
+        .expect("highlight");
+    let (_, bounds) = app.external_indicator_bounds().expect("indicator");
+    let before = indicator_screen_diameter(&app, test_viewport(10, true), 0, bounds);
+    assert!((before - 30.0).abs() < 0.01, "{before}");
+
+    // Rebuilding the active indicator uses the new cell geometry even though
+    // the request itself is not repeated.
+    app.update_viewport(test_viewport(20, true));
+    let (_, bounds) = app.external_indicator_bounds().expect("indicator");
+    let after = indicator_screen_diameter(&app, test_viewport(20, true), 0, bounds);
+    assert!((after - 60.0).abs() < 0.01, "{after}");
+}
+
+#[test]
+fn adaptive_indicator_size_clamps_and_falls_back_without_geometry() {
+    let mut app = App::new(tall_document());
+    let visual = VisualFeedbackOptions {
+        indicator_px: Some(IndicatorSize::Adaptive {
+            scale: 3.0,
+            min: 24,
+            max: 64,
+        }),
+        ..VisualFeedbackOptions::default()
+    };
+
+    // No viewport has been installed, so cell geometry is unknown.
+    app.highlight_page_point_with_options(0, 100.0, 100.0, visual)
+        .expect("highlight");
+    let (_, bounds) = app.external_indicator_bounds().expect("indicator");
+    assert!((bounds.width - 44.0).abs() < 0.01, "{bounds:?}");
+
+    app.update_viewport(test_viewport(30, true));
+    let (_, bounds) = app.external_indicator_bounds().expect("indicator");
+    let diameter = indicator_screen_diameter(&app, test_viewport(30, true), 0, bounds);
+    assert!((diameter - 64.0).abs() < 0.01, "{diameter}");
+}
+
+#[test]
+fn adaptive_indicator_size_is_independent_of_pdf_zoom() {
+    let mut app = App::new(tall_document());
+    let viewport = test_viewport(20, true);
+    app.update_viewport(viewport);
+    let visual = VisualFeedbackOptions {
+        indicator_px: Some(IndicatorSize::Adaptive {
+            scale: 2.2,
+            min: 24,
+            max: 64,
+        }),
+        ..VisualFeedbackOptions::default()
+    };
+    app.highlight_page_point_with_options(0, 100.0, 100.0, visual)
+        .expect("highlight");
+    let (_, before) = app.external_indicator_bounds().expect("indicator");
+    let before = indicator_screen_diameter(&app, viewport, 0, before);
+    assert!((before - 44.0).abs() < 0.01, "{before}");
+
+    app.handle_key(KeyEvent::from(KeyCode::Char('=')));
+    app.handle_key(KeyEvent::from(KeyCode::Char('=')));
+    let (_, after) = app.external_indicator_bounds().expect("indicator");
+    let after = indicator_screen_diameter(&app, viewport, 0, after);
+    assert!((after - 44.0).abs() < 0.01, "{after}");
+}
+
+#[test]
+fn zero_cell_height_falls_back_to_the_default_diameter() {
+    let mut app = App::new(tall_document());
+    let mut viewport = test_viewport(10, true);
+    viewport.cell.height = 0;
+    viewport.height = 400;
+    app.update_viewport(viewport);
+    let visual = VisualFeedbackOptions {
+        indicator_px: Some(IndicatorSize::Adaptive {
+            scale: 3.0,
+            min: 24,
+            max: 64,
+        }),
+        ..VisualFeedbackOptions::default()
+    };
+    app.highlight_page_point_with_options(0, 100.0, 100.0, visual)
+        .expect("highlight");
+    let (_, bounds) = app.external_indicator_bounds().expect("indicator");
+    assert!((bounds.width - 44.0).abs() < 0.01, "{bounds:?}");
+}
+
+#[test]
+fn mouse_click_events_still_report_page_coordinates_without_highlighting() {
+    let mut app = App::new(tall_document());
+    let click_event = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 50,
+        row: 5,
+        modifiers: KeyModifiers::NONE,
+    };
+    app.handle_mouse(click_event);
+
+    let click = app.take_external_click().expect("click event");
+    assert_eq!(click.page_index, 0);
+    assert!(click.x >= 0.0 && click.x <= 200.0, "{click:?}");
+    assert!(click.y >= 0.0 && click.y <= 400.0, "{click:?}");
+    assert!(app.external_indicator_bounds().is_none());
 }

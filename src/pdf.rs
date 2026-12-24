@@ -62,6 +62,7 @@ pub struct PdfBackendOptions {
     pub dark_mode: bool,
     pub watch_mode: bool,
     pub kitty_override: Option<bool>,
+    pub control_socket: Option<PathBuf>,
 }
 
 #[derive(Parser, Debug)]
@@ -104,6 +105,7 @@ impl PdfBackendOptions {
                 .or_else(|| env::var_os("PDFIUM_LIB_PATH").map(PathBuf::from)),
             dark_mode: cli.dark_mode,
             kitty_override: None,
+            control_socket: None,
         })
     }
 
@@ -165,6 +167,7 @@ impl PdfBackendOptions {
             pdfium_lib_path,
             dark_mode,
             kitty_override: None,
+            control_socket: None,
         })
     }
 }
