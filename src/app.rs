@@ -5304,20 +5304,29 @@ fn follow_hint_badge_rect(hint: &FollowHint) -> Rect {
 }
 
 fn generate_hint_labels(count: usize) -> Vec<String> {
-    (0..count).map(label_for_index).collect()
+    let width = hint_label_width(count);
+    (0..count)
+        .map(|index| label_for_index(index, width))
+        .collect()
 }
 
-fn label_for_index(mut index: usize) -> String {
-    let mut label = String::new();
-    loop {
-        let rem = index % 26;
-        label.insert(0, (b'a' + rem as u8) as char);
-        if index < 26 {
-            break;
-        }
-        index = index / 26 - 1;
+fn hint_label_width(count: usize) -> usize {
+    let mut width = 1;
+    let mut capacity = 26usize;
+    while capacity < count {
+        capacity = capacity.saturating_mul(26);
+        width += 1;
     }
-    label
+    width
+}
+
+fn label_for_index(mut index: usize, width: usize) -> String {
+    let mut bytes = vec![b'a'; width];
+    for byte in bytes.iter_mut().rev() {
+        *byte = b'a' + (index % 26) as u8;
+        index /= 26;
+    }
+    String::from_utf8(bytes).expect("hint labels contain only ASCII letters")
 }
 
 fn open_external_uri(uri: &str) -> io::Result<()> {
