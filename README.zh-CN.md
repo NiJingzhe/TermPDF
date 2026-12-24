@@ -8,6 +8,13 @@ TermPDF 是一个终端 PDF 阅读器，使用 Rust、ratatui、PDFium 和 Kitty
 
 ## 更新日志
 
+### 0.5.2
+
+- 修复 Kitty 图形探测回复的读取逻辑，避免终端错误文本泄漏为 TUI 键盘输入；显式渲染覆盖选项会跳过探测。
+- 在终端 resize 和 PDF reload 后失效分层 Kitty 图片缓存，并在 reload 替换期间保留旧画面，避免闪屏。
+- 规范化旋转页面和非零 page-box origin 下的文本、链接、图片及目标坐标，覆盖跨页链接和可选坐标。
+- 让 Follow 模式的链接提示不再互为前缀，超过 26 个可见链接时多字符提示仍可访问。
+
 ### 0.5.1
 
 - 新增启动时 Kitty 图形协议运行时探测（`a=q`），在超时或无响应时回退到环境变量白名单。
@@ -137,8 +144,8 @@ termpdf completions fish > ~/.config/fish/completions/termpdf.fish
 从 GitHub Releases 页面下载适合你平台的压缩包，然后解压：
 
 ```bash
-tar -xzf termpdf-0.5.1-x86_64-unknown-linux-gnu.tar.gz
-cd termpdf-0.5.1-x86_64-unknown-linux-gnu
+tar -xzf termpdf-0.5.2-x86_64-unknown-linux-gnu.tar.gz
+cd termpdf-0.5.2-x86_64-unknown-linux-gnu
 ./termpdf path/to/file.pdf
 ```
 
