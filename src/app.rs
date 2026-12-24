@@ -50,6 +50,20 @@ const MOUSE_ZOOM_STEP_PERCENT: i16 = 10;
 const COALESCED_ZOOM_LIMIT_PERCENT: i16 = 50;
 const JUMP_HISTORY_LIMIT: usize = 100;
 
+type ImageRenderKey = (u64, Rect, (u16, u16, u16, u16), Option<usize>);
+type CropData = (
+    PageBitmapKey,
+    Arc<[u8]>,
+    u32,
+    u32,
+    u32,
+    u32,
+    u16,
+    u16,
+    u16,
+    u16,
+);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunOptions {
     pub watch_mode: bool,
@@ -315,7 +329,7 @@ pub fn run(
     let mut needs_tui_redraw = true;
     let mut outline_open_prev = false;
     let mut cached_window: Option<terminal::WindowSize> = None;
-    let mut last_image_key: Option<(u64, Rect, (u16, u16, u16, u16), Option<usize>)> = None;
+    let mut last_image_key: Option<ImageRenderKey> = None;
     let mut invalidate_kitty_images = false;
     let mut reload_kitty_images = false;
     let allow_kitty_crop =
@@ -647,18 +661,7 @@ fn render_layered_kitty_images(
     transport: KittyTransport,
 ) -> io::Result<()> {
     let dark_mode = app.dark_mode();
-    let mut crops_data: Vec<(
-        PageBitmapKey,
-        Arc<[u8]>,
-        u32,
-        u32,
-        u32,
-        u32,
-        u16,
-        u16,
-        u16,
-        u16,
-    )> = Vec::new();
+    let mut crops_data: Vec<CropData> = Vec::new();
     let mut overlays: Vec<PageOverlayFrame> = Vec::new();
 
     if let Some(page_index) = app.presentation_page {
@@ -4264,20 +4267,29 @@ fn follow_hint_badge_rect(hint: &FollowHint) -> Rect {
 }
 
 fn generate_hint_labels(count: usize) -> Vec<String> {
-    (0..count).map(label_for_index).collect()
+    let width = hint_label_width(count);
+    (0..count)
+        .map(|index| label_for_index(index, width))
+        .collect()
 }
 
-fn label_for_index(mut index: usize) -> String {
-    let mut label = String::new();
-    loop {
-        let rem = index % 26;
-        label.insert(0, (b'a' + rem as u8) as char);
-        if index < 26 {
-            break;
-        }
-        index = index / 26 - 1;
+fn hint_label_width(count: usize) -> usize {
+    let mut width = 1;
+    let mut capacity = 26usize;
+    while capacity < count {
+        capacity = capacity.saturating_mul(26);
+        width += 1;
     }
-    label
+    width
+}
+
+fn label_for_index(mut index: usize, width: usize) -> String {
+    let mut bytes = vec![b'a'; width];
+    for byte in bytes.iter_mut().rev() {
+        *byte = b'a' + (index % 26) as u8;
+        index /= 26;
+    }
+    String::from_utf8(bytes).expect("hint labels contain only ASCII letters")
 }
 
 fn open_external_uri(uri: &str) -> io::Result<()> {
